@@ -1,49 +1,56 @@
 """
-VARNA v2.3 - Centralized Logger
-Provides a pre-configured logger for all modules.
+VARNA - Centralized Logger
+One rotating log file shared by every module.
 """
 
 import logging
 import sys
-from pathlib import Path
+from logging.handlers import RotatingFileHandler
+
+from utils.config import section
+from utils.paths import user_data_path
+
+_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s"
+_ROOT_NAME = "varna_app"
+_configured = False
 
 
-def get_logger(name: str, level: int = logging.INFO) -> logging.Logger:
-    """
-    Returns a named logger with console and file handlers.
+def _configure() -> None:
+    global _configured
+    if _configured:
+        return
+    _configured = True
 
-    Args:
-        name: Module name (typically __name__).
-        level: Logging level (default: INFO).
+    level = getattr(logging, str(section("logging").get("level", "INFO")).upper(), logging.INFO)
+    root = logging.getLogger(_ROOT_NAME)
+    root.setLevel(level)
+    root.propagate = False
+    formatter = logging.Formatter(_FORMAT, datefmt="%Y-%m-%d %H:%M:%S")
 
-    Returns:
-        Configured logging.Logger instance.
-    """
-    logger = logging.getLogger(name)
+    # The packaged app has no console, so sys.stdout is None there.
+    if sys.stdout is not None:
+        try:
+            sys.stdout.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+        console = logging.StreamHandler(sys.stdout)
+        console.setFormatter(formatter)
+        root.addHandler(console)
 
-    # Avoid adding handlers if they already exist (e.g. on reimport)
-    if logger.handlers:
-        return logger
+    try:
+        log_dir = user_data_path("logs")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_dir / "varna.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        )
+        file_handler.setFormatter(formatter)
+        root.addHandler(file_handler)
+    except OSError:
+        # Logging must never stop the assistant from starting.
+        root.addHandler(logging.NullHandler())
 
-    logger.setLevel(level)
 
-    formatter = logging.Formatter(
-        fmt="%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    # --- Console Handler ---
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(level)
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
-
-    # --- File Handler ---
-    log_dir = Path(__file__).resolve().parent.parent / "logs"
-    log_dir.mkdir(exist_ok=True)
-    file_handler = logging.FileHandler(log_dir / "varna.log", encoding="utf-8")
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-
-    return logger
+def get_logger(name: str) -> logging.Logger:
+    """Return a named logger that writes to the shared console and file."""
+    _configure()
+    return logging.getLogger(_ROOT_NAME).getChild(name)

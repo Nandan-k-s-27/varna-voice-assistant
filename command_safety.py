@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Command Safety & Intent Isolation Engine
+VARNA - Command Safety & Intent Isolation Engine
 4-Gate Architecture for safe, accurate command execution.
 
 Gate 1: Similarity Threshold Split (risk-based thresholds)

@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Window Manager
+VARNA - Window Manager
 Smart application control using pygetwindow + AppManager fallback.
 
 Provides:
@@ -10,8 +10,9 @@ Provides:
   - Fallback to AppManager for unknown apps
 """
 
-import subprocess
+import os
 import time
+
 from utils.logger import get_logger
 
 log = get_logger(__name__)
@@ -82,6 +83,46 @@ _LAUNCH_MAP = {
 }
 
 
+def _is_own_window(title: str) -> bool:
+    return title.strip().lower() == "varna"
+
+
+def _focus(win) -> bool:
+    """
+    Bring a window to the front.
+
+    Windows may refuse to change focus, and pygetwindow then raises even
+    though the app is running. That must never be treated as "not running",
+    or every "open" would start another copy.
+    """
+    try:
+        if win.isMinimized:
+            win.restore()
+            time.sleep(0.2)
+        win.activate()
+        return True
+    except Exception as exc:
+        log.info("Windows did not give focus to '%s': %s", win.title, exc)
+    try:
+        # Minimise and restore is the documented way around the focus lock.
+        win.minimize()
+        win.restore()
+        return True
+    except Exception as exc:
+        log.warning("Could not focus '%s': %s", win.title, exc)
+        return False
+
+
+def _shell_open(name: str) -> bool:
+    """Start a program by name, like the Run dialog. Never goes through a shell."""
+    try:
+        os.startfile(name)
+        return True
+    except OSError as exc:
+        log.info("Windows could not start '%s': %s", name, exc)
+        return False
+
+
 class WindowManager:
     """Smart window management using pygetwindow."""
 
@@ -98,7 +139,7 @@ class WindowManager:
         windows = []
         for w in gw.getAllWindows():
             # Exclude VARNA's own window to avoid self-focusing loops
-            if w.title and "varna" in w.title.lower():
+            if w.title and _is_own_window(w.title):
                 continue
             if w.title and hint.lower() in w.title.lower():
                 windows.append(w)
@@ -110,7 +151,7 @@ class WindowManager:
         all_windows = [w for w in gw.getAllWindows() if w.title and w.title.strip()]
         for w in all_windows:
             title_lower = w.title.lower()
-            if "varna" in title_lower:
+            if _is_own_window(title_lower):
                 continue
                 
             # Check if any word in the title fuzzy-matches the app name
@@ -141,81 +182,47 @@ class WindowManager:
         """
         app_lower = app_name.lower().strip()
 
-        if _HAS_GW:
-            windows = self._find_windows(app_lower)
-            if windows:
-                win = windows[0]  # Use the first matching window
-                try:
-                    if win.isMinimized:
-                        win.restore()
-                        time.sleep(0.3)
-                        win.activate()
-                        log.info("Restored minimized window: '%s'", win.title)
-                        return "restored", f"Restored {app_name}"
-                    else:
-                        win.activate()
-                        log.info("Focused existing window: '%s'", win.title)
-                        return "focused", f"Focused {app_name}"
-                except Exception as exc:
-                    log.warning("Could not activate window '%s': %s", win.title, exc)
-                    # Fall through to launch
+        windows = self._find_windows(app_lower)
+        if windows:
+            win = windows[0]
+            was_minimized = win.isMinimized
+            if not _focus(win):
+                return "focused", f"{app_name} is already open"
+            if was_minimized:
+                return "restored", f"Restored {app_name}"
+            return "focused", f"Focused {app_name}"
 
-        # Not running — try hardcoded launch map first
-        if app_lower in _LAUNCH_MAP:
-            exec_name = _LAUNCH_MAP[app_lower]
-            try:
-                subprocess.Popen(
-                    ["powershell", "-Command", f"Start-Process {exec_name}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                log.info("Launched (hardcoded): '%s'", exec_name)
-                return "launched", f"Opened {app_name}"
-            except Exception as exc:
-                log.error("Failed to launch '%s': %s", exec_name, exc)
-                return "error", f"Could not open {app_name}: {exc}"
+        return self._launch(app_name)
 
-        # Fallback — use AppManager for dynamic apps
-        if _app_manager:
-            action, msg = _app_manager.launch(app_lower)
-            if action == "launched":
-                return action, msg
-            if action == "suggest":
-                return "suggest", msg  # Suggestions list (comma-separated)
-            if action == "not_found":
-                return "not_found", msg
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _launch(app_name: str) -> tuple[str, str]:
+        """Start one new instance and report what really happened."""
+        app_lower = app_name.lower().strip()
 
-        # Last resort — try Start-Process with the raw name
-        try:
-            subprocess.Popen(
-                ["powershell", "-Command", f"Start-Process {app_lower}"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            log.info("Launched (raw): '%s'", app_lower)
+        exec_name = _LAUNCH_MAP.get(app_lower)
+        # "code" is a console script on PATH, so prefer the app index for it.
+        if exec_name and exec_name != "code" and _shell_open(exec_name):
+            log.info("Launched: '%s'", exec_name)
             return "launched", f"Opened {app_name}"
-        except Exception as exc:
-            log.error("Failed to launch '%s': %s", app_lower, exc)
-            return "error", f"Could not open {app_name}: {exc}"
+
+        if _app_manager:
+            return _app_manager.launch(app_lower)
+
+        if exec_name and _shell_open(exec_name):
+            return "launched", f"Opened {app_name}"
+        return "not_found", f"Could not find {app_name}."
 
     # ------------------------------------------------------------------ #
     def smart_open_new(self, app_name: str) -> tuple[str, str]:
-        """Force-launch a new instance regardless of running state."""
-        app_lower = app_name.lower().strip()
-        exec_name = _LAUNCH_MAP.get(app_lower, app_lower)
-        try:
-            subprocess.Popen(
-                ["powershell", "-Command", f"Start-Process {exec_name}"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            log.info("Launched new instance (forced): '%s'", exec_name)
-            return "launched", f"Opened new {app_name} window"
-        except Exception as exc:
-            return "error", f"Could not open {app_name}: {exc}"
+        """Launch another instance even if the app is already running."""
+        return self._launch(app_name)
 
     # ------------------------------------------------------------------ #
     def minimize(self, app_name: str) -> str:
         """Minimize the app window."""
         if not _HAS_GW:
-            return f"Cannot minimize — pygetwindow not installed."
+            return "Cannot minimize — pygetwindow not installed."
 
         windows = self._find_windows(app_name)
         if windows:
@@ -231,7 +238,7 @@ class WindowManager:
     def maximize(self, app_name: str) -> str:
         """Maximize the app window."""
         if not _HAS_GW:
-            return f"Cannot maximize — pygetwindow not installed."
+            return "Cannot maximize — pygetwindow not installed."
 
         windows = self._find_windows(app_name)
         if windows:
@@ -247,38 +254,26 @@ class WindowManager:
     def restore(self, app_name: str) -> str:
         """Restore a minimized app window."""
         if not _HAS_GW:
-            return f"Cannot restore — pygetwindow not installed."
+            return "Cannot restore — pygetwindow not installed."
 
         windows = self._find_windows(app_name)
         if windows:
-            try:
-                windows[0].restore()
-                time.sleep(0.2)
-                windows[0].activate()
-                log.info("Restored: '%s'", windows[0].title)
+            if _focus(windows[0]):
                 return f"Restored {app_name}"
-            except Exception as exc:
-                return f"Could not restore {app_name}: {exc}"
+            return f"Could not restore {app_name}."
         return f"{app_name} is not running."
 
     # ------------------------------------------------------------------ #
     def switch_to(self, app_name: str) -> str:
         """Bring the app to front / focus it."""
         if not _HAS_GW:
-            return f"Cannot switch — pygetwindow not installed."
+            return "Cannot switch — pygetwindow not installed."
 
         windows = self._find_windows(app_name)
         if windows:
-            try:
-                win = windows[0]
-                if win.isMinimized:
-                    win.restore()
-                    time.sleep(0.2)
-                win.activate()
-                log.info("Switched to: '%s'", win.title)
+            if _focus(windows[0]):
                 return f"Switched to {app_name}"
-            except Exception as exc:
-                return f"Could not switch to {app_name}: {exc}"
+            return f"Could not switch to {app_name}."
         return f"{app_name} is not running."
 
     # ------------------------------------------------------------------ #

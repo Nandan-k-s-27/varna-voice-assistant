@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Safe PowerShell Executor
+VARNA - Safe PowerShell Executor
 Runs ONLY whitelisted commands via subprocess.
 Never accepts raw user text — all input must pass through the Parser first.
 
@@ -9,20 +9,12 @@ Supports:
   - Robust app-launch fallback (v2.4): tries PATH → common install dirs
 """
 
-import subprocess
 import re
+import subprocess
+
 from utils.logger import get_logger
 
 log = get_logger(__name__)
-
-# Common install locations searched as fallback when Start-Process fails.
-# The placeholder {app} is replaced with the target exe name.
-_APP_FALLBACK_PATHS = [
-    r"C:\Program Files\{app}\{app}.exe",
-    r"C:\Program Files (x86)\{app}\{app}.exe",
-    r"C:\Users\{username}\AppData\Local\{app}\{app}.exe",
-    r"C:\Users\{username}\AppData\Roaming\{app}\{app}.exe",
-]
 
 # Map of well-known exe names → common absolute paths (prioritised lookup)
 _KNOWN_PATHS: dict[str, list[str]] = {
@@ -45,10 +37,6 @@ _KNOWN_PATHS: dict[str, list[str]] = {
     "spotify": [
         r"C:\Users\{username}\AppData\Roaming\Spotify\Spotify.exe",
     ],
-    "discord": [
-        r"C:\Users\{username}\AppData\Local\Discord\Update.exe",
-        r"C:\Users\{username}\AppData\Local\Discord\app-*/Discord.exe",
-    ],
     "steam": [
         r"C:\Program Files (x86)\Steam\steam.exe",
         r"C:\Program Files\Steam\steam.exe",
@@ -60,7 +48,6 @@ _KNOWN_PATHS: dict[str, list[str]] = {
         r"C:\Users\{username}\AppData\Roaming\Zoom\bin\Zoom.exe",
     ],
     "teams": [
-        r"C:\Users\{username}\AppData\Local\Microsoft\Teams\Update.exe",
         r"C:\Program Files\Microsoft\Teams\current\Teams.exe",
     ],
     "vlc": [
@@ -80,49 +67,40 @@ _KNOWN_PATHS: dict[str, list[str]] = {
     ],
 }
 
-# Regex to extract the target exe name from a Start-Process command
+# A command that is one plain Start-Process call: exe name, then its arguments.
 _START_PROCESS_RE = re.compile(
-    r"Start-Process\s+(?:-FilePath\s+)?['\"]?([A-Za-z0-9_\-\.]+)['\"]?",
+    r"^\s*Start-Process\s+(?:-FilePath\s+)?"
+    r"(?P<quote>['\"]?)(?P<app>[A-Za-z0-9_\-]+)(?:\.exe)?(?P=quote)"
+    r"(?P<args>\s+[^;|\n]*)?$",
     re.IGNORECASE,
 )
 
 
 def _build_robust_launch(command: str) -> str:
     """
-    Wrap a Start-Process command into a script that:
-      1. Tries the bare name (works if the app is on PATH).
-      2. Falls back to known absolute paths if that fails.
-      3. Returns a meaningful error if nothing works.
+    Make a Start-Process command also try the app's usual install folders.
+
+    The original command runs first. Only if Windows cannot find the app are
+    the known locations tried, with the same arguments, and at most one
+    launch succeeds.
     """
-    m = _START_PROCESS_RE.search(command)
+    m = _START_PROCESS_RE.match(command)
     if not m:
-        return command  # can't improve it, return as-is
-
-    app_name = m.group(1).lower().rstrip(".exe")
-    known = _KNOWN_PATHS.get(app_name, [])
-
+        return command
+    app = m.group("app").lower()
+    known = _KNOWN_PATHS.get(app)
     if not known:
-        # Just add -ErrorAction Stop so failures are visible
-        return command.replace("Start-Process", "Start-Process", 1)  # unchanged
+        return command
 
-    # Build a PowerShell try-chain
-    known_str = ", ".join(f"'{p}'" for p in known)
-    ps_script = (
-        f"$appName = '{app_name}';\n"
-        f"$knownPaths = @({known_str});\n"
-        f"$launched = $false;\n"
-        f"# Try PATH first\n"
-        f"try {{ Start-Process '{app_name}' -ErrorAction Stop; $launched = $true }} catch {{}}\n"
-        f"# Try known install paths\n"
-        f"if (-not $launched) {{\n"
-        f"  foreach ($p in $knownPaths) {{\n"
-        f"    $expanded = [System.Environment]::ExpandEnvironmentVariables($p -replace '{{username}}', $env:USERNAME);\n"
-        f"    if (Test-Path $expanded) {{ Start-Process $expanded; $launched = $true; break }}\n"
-        f"  }}\n"
-        f"}}\n"
-        f"if (-not $launched) {{ Write-Error \"Could not find '$appName' on this system.\" }}"
+    args = (m.group("args") or "").strip()
+    paths = ", ".join(f"'{p}'" for p in known)
+    return (
+        f"try {{ Start-Process {app} {args} -ErrorAction Stop }} catch {{ "
+        f"$exe = @({paths}) | ForEach-Object {{ $_.Replace('{{username}}', $env:USERNAME) }} | "
+        f"Where-Object {{ Test-Path $_ }} | Select-Object -First 1; "
+        f"if ($exe) {{ Start-Process $exe {args} -ErrorAction Stop }} "
+        f"else {{ throw 'Could not find {app} on this computer.' }} }}"
     )
-    return ps_script
 
 
 class Executor:
@@ -144,8 +122,7 @@ class Executor:
             return False, "No command provided."
 
         # Upgrade bare Start-Process commands to use fallback path resolution
-        if "Start-Process" in command and "\n" not in command:
-            command = _build_robust_launch(command)
+        command = _build_robust_launch(command)
 
         log.info("Executing: %s", command[:200])
 
@@ -154,6 +131,7 @@ class Executor:
                 ["powershell", "-NoProfile", "-Command", command],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=30,          # prevent runaway commands
                 creationflags=subprocess.CREATE_NO_WINDOW,  # no popup window
             )

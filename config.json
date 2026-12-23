@@ -1,5 +1,5 @@
 {
-    "version": "2.3",
+    "version": "2.5.0",
     "stt": {
         "engine": "whisper",
         "whisper_model": "base",
@@ -8,7 +8,8 @@
         "compute_type": "int8",
         "confidence_threshold": 0.45,
         "fallback_model": "base",
-        "enable_hybrid_fallback": true
+        "enable_hybrid_fallback": true,
+        "allow_cloud_fallback": false
     },
     "tts": {
         "rate": 190,

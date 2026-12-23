@@ -1,12 +1,12 @@
 """
-VARNA v2.3 - Standalone Debug Script
+VARNA - Standalone Debug Script
 Run this to troubleshoot hardware or dependency issues.
 """
 
 import sys
-import os
 import json
-from pathlib import Path
+
+from utils.paths import user_data_path
 
 def print_header(text):
     print(f"\n{'='*60}")
@@ -15,7 +15,7 @@ def print_header(text):
 
 def check_dependencies():
     print_header("1. Checking Dependencies")
-    deps = ["speech_recognition", "pyttsx3", "pyautogui", "psutil", "win32gui", "pythoncom", "PIL", "pystray"]
+    deps = ["speech_recognition", "faster_whisper", "pyautogui", "psutil", "win32gui", "pythoncom", "PIL", "pystray"]
     missing = []
     for d in deps:
         try:
@@ -41,20 +41,19 @@ def check_mic():
         print(f"❌ Mic Error: {e}")
         return False
 
-def check_internet():
-    print_header("3. Checking Internet (for Google STT)")
-    import socket
-    try:
-        socket.create_connection(("www.google.com", 80), timeout=3)
-        print("✅ Internet connection OK")
+def check_speech_model():
+    print_header("3. Checking Offline Speech Model")
+    from stt_engine import find_local_model
+    folder = find_local_model("base")
+    if folder:
+        print(f"✅ Found: {folder}")
         return True
-    except OSError:
-        print("⚠️  No Internet - Google STT will likely fail.")
-        return False
+    print("⚠️  Not downloaded yet. The first start needs internet once.")
+    return False
 
 def check_app_index():
     print_header("4. Checking App Index (apps.json)")
-    cache_path = Path("apps.json")
+    cache_path = user_data_path("apps.json")
     if not cache_path.exists():
         print("⚠️  apps.json MISSING - Universal app control will be limited.")
         return False
@@ -81,13 +80,15 @@ def check_window_mgr():
         return False
 
 def main():
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print_header("VARNA SYSTEM DIAGNOSTICS")
     print(f"Python: {sys.version.split(' ')[0]}")
     print(f"OS:     {sys.platform}")
     
     missing = check_dependencies()
     check_mic()
-    check_internet()
+    check_speech_model()
     check_app_index()
     check_window_mgr()
     
@@ -95,7 +96,7 @@ def main():
     if missing:
         print(f"Recommendation: pip install {' '.join(missing)}")
     else:
-        print("Everything looks good! If issues persist, check varna.log.")
+        print("Everything looks good! If issues persist, check logs/varna.log.")
 
 if __name__ == "__main__":
     main()

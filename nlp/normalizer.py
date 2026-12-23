@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Text Normalizer
+VARNA - Text Normalizer
 Filler word removal, Indian accent correction, and text cleaning for command recognition.
 """
 
@@ -12,8 +12,8 @@ log = get_logger(__name__)
 _ACCENT_CORRECTIONS = {
     # App names often misheard
     "crome": "chrome", "krome": "chrome", "grome": "chrome", "chrom": "chrome",
-    "crown": "chrome", "gram": "chrome", "from": "chrome", "chrome chrome": "chrome",
-    "crumb": "chrome", "cram": "chrome", "krom": "chrome",
+    "chrome chrome": "chrome",
+    "krom": "chrome",
     "fire fax": "firefox", "fire fox": "firefox", "fierfox": "firefox",
     "fire foks": "firefox", "firefix": "firefox",
     "vatsapp": "whatsapp", "watsapp": "whatsapp", "what sapp": "whatsapp",
@@ -21,12 +21,12 @@ _ACCENT_CORRECTIONS = {
     "wats app": "whatsapp", "votsapp": "whatsapp", "whatsaap": "whatsapp",
     "sportify": "spotify", "spot ify": "spotify", "spotifi": "spotify",
     "spottify": "spotify", "spotify fy": "spotify",
-    "diskord": "discord", "dis cord": "discord", "discard": "discord",
+    "diskord": "discord", "dis cord": "discord",
     "tele gram": "telegram", "telegrams": "telegram", "teleg ram": "telegram",
-    "calculater": "calculator", "kelculator": "calculator", "calculus": "calculator",
+    "calculater": "calculator", "kelculator": "calculator",
     "calculeter": "calculator", "calculetor": "calculator", "kelculater": "calculator",
-    "note pad": "notepad", "not pad": "notepad", "no pad": "notepad",
-    "notes pad": "notepad", "not bad": "notepad",
+    "note pad": "notepad", "not pad": "notepad",
+    "notes pad": "notepad",
     "vee es code": "vscode", "vs kode": "vscode", "v s code": "vscode",
     "vees code": "vscode", "we es code": "vscode", "v code": "vscode",
     "power point": "powerpoint", "power pointer": "powerpoint",
@@ -36,17 +36,17 @@ _ACCENT_CORRECTIONS = {
     "your tube": "youtube", "u2b": "youtube",
     "git hub": "github", "get hub": "github", "kit hub": "github",
     "g mail": "gmail", "gee mail": "gmail", "ji mail": "gmail",
-    "linked in": "linkedin", "linkin": "linkedin", "linking": "linkedin",
+    "linked in": "linkedin", "linkin": "linkedin",
     "what's app": "whatsapp",
     "net flicks": "netflix", "net flex": "netflix", "netfliks": "netflix",
     "flip kart": "flipkart", "flip cart": "flipkart",
     "stack overflow": "stackoverflow", "stack over flow": "stackoverflow",
     "chat gpt": "chatgpt", "chut gpt": "chatgpt", "chat gbt": "chatgpt",
     "joom": "zoom", "jhoom": "zoom", "jum": "zoom",
-    "hedge": "edge", "edg": "edge", "ej": "edge", "hej": "edge",
-    "ward": "word", "vord": "word", "woad": "word",
-    "excell": "excel", "axel": "excel", "eggcel": "excel",
-    "pant": "paint", "paynt": "paint", "pent": "paint",
+    "edg": "edge", "ej": "edge", "hej": "edge",
+    "vord": "word", "woad": "word",
+    "excell": "excel", "eggcel": "excel",
+    "paynt": "paint",
     "hotstar": "hotstar", "hot star": "hotstar",
     "geeks for geeks": "geeksforgeeks", "geeks4geeks": "geeksforgeeks",
     "leet code": "leetcode", "lead code": "leetcode",
@@ -56,18 +56,17 @@ _ACCENT_CORRECTIONS = {
     "post man": "postman", "postmen": "postman",
     "android studeo": "android studio",
     # Common verb misrecognitions
-    "clothes": "close", "cloth": "close", "claws": "close",
-    "clothes it": "close it", "clothe": "close",
-    "lunch": "launch", "lawn": "launch", "lawnch": "launch",
+    "clothe": "close",
+    "lawnch": "launch",
     "lonch": "launch",
-    "opan": "open", "upon": "open", "oppen": "open",
+    "opan": "open", "oppen": "open",
     "open open": "open", "aupen": "open",
-    "strt": "start", "stat": "start", "startt": "start",
-    "sut": "shut", "shyt": "shut", "shot": "shut",
+    "strt": "start", "startt": "start",
+    "sut": "shut", "shyt": "shut",
     "swich": "switch", "swish": "switch", "svitch": "switch",
     "serch": "search", "surch": "search", "sarch": "search",
     "scrol": "scroll", "skroll": "scroll", "scrool": "scroll",
-    "pase": "paste", "past": "paste", "paaste": "paste",
+    "pase": "paste", "paaste": "paste",
     "kopy": "copy", "copi": "copy", "coppy": "copy",
     "delet": "delete", "deel": "delete", "delit": "delete",
     "minimise": "minimize", "minimaze": "minimize",
@@ -78,15 +77,12 @@ _ACCENT_CORRECTIONS = {
     "i want to see": "show", "let me see": "show",
     # Action words misheard
     "sellect": "select",
-    "undoo": "undo", "and do": "undo",
-    "based": "paste",
-    "copied": "copy", "copying": "copy",
+    "undoo": "undo",
     "brighten": "brightness up", "dim": "brightness down",
     # System commands misheard
     "shut it down": "shutdown", "shut down": "shutdown",
     "re start": "restart", "re boot": "reboot",
     "log of": "log off", "log out": "logout",
-    "slep": "sleep", "slip": "sleep",
 }
 _ACCENT_PATTERNS = sorted(_ACCENT_CORRECTIONS.items(), key=lambda x: len(x[0]), reverse=True)
 
@@ -95,6 +91,42 @@ _COMPILED_ACCENT_PATTERNS = [
     (re.compile(r"\b" + re.escape(wrong) + r"\b"), right, wrong)
     for wrong, right in _ACCENT_PATTERNS
 ]
+
+# Real English words that are only corrected where a command makes them
+# unambiguous. Applied everywhere they corrupt speech: "search recipes from
+# india" used to become "search recipes chrome india".
+_VERB_CORRECTIONS = {   # first word, followed by something
+    "clothes": "close", "cloth": "close", "claws": "close",
+    "lunch": "launch", "lawn": "launch", "upon": "open", "stat": "start",
+}
+_APP_CORRECTIONS = {    # the entire rest of an open/close/switch command
+    "crown": "chrome", "gram": "chrome", "from": "chrome", "crumb": "chrome",
+    "cram": "chrome", "discard": "discord", "calculus": "calculator",
+    "no pad": "notepad", "not bad": "notepad", "linking": "linkedin",
+    "hedge": "edge", "ward": "word", "axel": "excel", "pant": "paint",
+    "pent": "paint",
+}
+_APP_VERBS = r"open|launch|start|close|quit|switch to|minimize|maximize|restore"
+_APP_COMMAND = re.compile(rf"^((?:{_APP_VERBS})\s+)(.+)$")
+
+# The user's own words after these must reach the search engine or the
+# keyboard unchanged, so fillers and corrections are not applied to them.
+_FREE_TEXT_COMMAND = re.compile(
+    r"^((?:please\s+|can you\s+|could you\s+|varna\s+|hey varna\s+)*)"
+    r"(search(?:\s+(?:for|youtube|google|wikipedia|amazon|flipkart|github|reddit|images|maps))?"
+    r"|google|look up|translate)\s+(\S.*)$"
+)
+
+
+def _correct_ambiguous(text: str) -> str:
+    first, _, rest = text.partition(" ")
+    if rest and first in _VERB_CORRECTIONS:
+        text = f"{_VERB_CORRECTIONS[first]} {rest}"
+    m = _APP_COMMAND.match(text)
+    if m and m.group(2) in _APP_CORRECTIONS:
+        text = m.group(1) + _APP_CORRECTIONS[m.group(2)]
+    return text
+
 
 # Filler / noise words to strip before matching
 _FILLER_WORDS = [
@@ -256,6 +288,12 @@ class TextNormalizer:
         cleaned = _STT_PUNCT_TRAIL.sub('', cleaned).strip()
         cleaned = _STT_PUNCT_LEAD.sub('', cleaned).strip()
 
+        free = _FREE_TEXT_COMMAND.match(cleaned)
+        if free:
+            return _MULTI_SPACE.sub(" ", f"{free.group(2)} {free.group(3)}").strip()
+
+        cleaned = _correct_ambiguous(cleaned)
+
         # Step 1: Indian accent / STT corrections (pre-compiled patterns)
         for pattern, right, wrong in _COMPILED_ACCENT_PATTERNS:
             if wrong not in cleaned:
@@ -269,7 +307,8 @@ class TextNormalizer:
             cleaned = pattern.sub(" ", cleaned)
 
         # Collapse multiple spaces
-        cleaned = _MULTI_SPACE.sub(" ", cleaned).strip()
+        cleaned = _MULTI_SPACE.sub(" ", cleaned).strip(" ,")
+        cleaned = _correct_ambiguous(cleaned)
 
         log.debug("NLP clean: '%s' → '%s'", text, cleaned)
         return cleaned

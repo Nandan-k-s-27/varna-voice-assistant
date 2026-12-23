@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Grammar Pattern Matcher
+VARNA - Grammar Pattern Matcher
 Template-based command recognition using grammar patterns.
 
 Patterns like:

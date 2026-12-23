@@ -1,5 +1,5 @@
 """
-VARNA v2.3 — Voice-Activated Resource & Navigation Assistant
+VARNA — Voice-Activated Resource & Navigation Assistant
 Main entry point.
 
 Pipeline:
@@ -7,12 +7,15 @@ Pipeline:
   →  ⚡ Executor / Window Manager / AppManager / PyAutoGUI  →  🔊 TTS Response
 """
 
-import sys
+import ctypes
+import getpass
 import os
+import sys
 import re
 import time
 import threading
 import datetime
+import logging
 import platform
 from listener import Listener
 from parser import Parser, ParseResult
@@ -24,11 +27,14 @@ from macros import MacroManager
 from tray import TrayUI
 from window_manager import WindowManager, set_app_manager
 from app_manager import AppManager
+from single_instance import SingleInstance
+from transcript import strip_edges
+from utils.config import section
 from utils.logger import get_logger
+from utils.paths import known_folder
+from version import __version__ as VERSION
 
 log = get_logger("VARNA")
-
-VERSION = "2.3"
 
 EXIT_PHRASES = {
     "exit", "quit", "stop", "goodbye", "bye", "shut up", "stop listening",
@@ -161,7 +167,7 @@ def _handle_conversational(text: str, speaker, tray) -> bool:
 
     # --- Username ---
     if t in _USERNAME_TRIGGERS:
-        user = os.getlogin()
+        user = getpass.getuser()
         speaker.say(f"You are logged in as {user}.")
         tray.update_result(f"User: {user}")
         return True
@@ -218,147 +224,224 @@ except ImportError:
     log.warning("pyautogui not installed — typing/tab/search features disabled.")
 
 
-# Thread-safe console printing
-PRINT_LOCK = threading.Lock()
+def _notify_user(message: str) -> None:
+    """Show a message even without a console (the packaged app has none)."""
+    print(message)
+    if getattr(sys, "frozen", False):
+        ctypes.windll.user32.MessageBoxW(None, message, "VARNA", 0x40 | 0x10000)
 
-def main() -> None:
-    """Run the VARNA assistant loop."""
 
+class Shutdown:
+    """One place to request and wait for the end of the program."""
+
+    # The microphone may be mid-phrase when Exit is clicked. Past this many
+    # seconds the process is ended, so no invisible copy keeps listening.
+    GRACE_SECONDS = 4.0
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    @property
+    def requested(self) -> bool:
+        return self._event.is_set()
+
+    def request(self) -> None:
+        if self._event.is_set():
+            return
+        self._event.set()
+        timer = threading.Timer(self.GRACE_SECONDS, self._force_exit)
+        timer.daemon = True
+        timer.start()
+
+    @staticmethod
+    def _force_exit() -> None:
+        log.info("VARNA v%s ended while waiting for the microphone.", VERSION)
+        logging.shutdown()
+        os._exit(0)
+
+
+def main() -> int:
+    """Run VARNA. Returns the process exit code."""
+    if "--version" in sys.argv[1:]:
+        print(f"VARNA {VERSION}")
+        return 0
+    if "--self-test" in sys.argv[1:]:
+        from self_test import run_self_test
+        return run_self_test()
+
+    instance = SingleInstance()
+    if not instance.acquire():
+        log.warning("Another VARNA is already running, exiting.")
+        _notify_user("VARNA is already running. Look for the sunflower at the "
+                     "bottom right of your screen or in the system tray.")
+        return 0
+    try:
+        return _run()
+    finally:
+        instance.release()
+
+
+def _run() -> int:
     log.info("=" * 60)
-    log.info("VARNA v%s starting up …", VERSION)
+    log.info("VARNA v%s starting up", VERSION)
     log.info("=" * 60)
+
+    shutdown = Shutdown()
+    tray = TrayUI(on_exit=shutdown.request)
 
     # --- Initialise components -------------------------------------------
     try:
-        speaker = Speaker(rate=190, volume=1.0)
+        tray.start()
+        tray.update_status("Starting ...")
+        speaker = Speaker()
         listener = Listener()
         parser = Parser()
         executor = Executor()
         context = SessionContext()
         monitor = ProcessMonitor(speaker=speaker)
         macros = MacroManager()
-        tray = TrayUI()
         win_mgr = WindowManager()
-        app_mgr = AppManager(auto_scan=True)  # v1.5: scan installed apps
-        set_app_manager(app_mgr)  # Wire into WindowManager
+        app_mgr = AppManager(auto_scan=True)
+        set_app_manager(app_mgr)
     except Exception as exc:
-        log.critical("Initialisation failed: %s", exc)
-        print(f"\n[FATAL] {exc}")
-        sys.exit(1)
+        log.critical("Initialisation failed: %s", exc, exc_info=True)
+        tray.stop()
+        _notify_user(f"VARNA could not start.\n\n{exc}")
+        return 1
 
-    # --- Start tray UI ---------------------------------------------------
-    tray.start()
+    # Load the speech model now, so the first command is not lost to it.
+    tray.update_status("Loading speech model ...")
+    if not listener.can_transcribe:
+        tray.stop()
+        speaker.shutdown()
+        _notify_user("VARNA could not load its speech model. The first start needs an "
+                     "internet connection to download it. Please connect and try again.")
+        return 1
 
-    # --- Calibrate mic ---------------------------------------------------
+    tray.update_status("Calibrating ...")
     speaker.say("Calibrating microphone. Please wait.")
     listener.calibrate(duration=1.5)
-    listener.mute(1.0)  # clear startup echo before first listen
-
-    # --- Greet -----------------------------------------------------------
     speaker.greet()
-    listener.mute(1.2)  # prevent greeting echo from being mis-recognized
+    listener.mute(1.0)
     tray.update_result("Ready")
 
-    # --- Main loop -------------------------------------------------------
     log.info("Entering main loop.")
-    print(f"\n🎤  VARNA v{VERSION} is listening. Say a command (or 'exit' to quit).\n")
+    print(f"\nVARNA v{VERSION} is listening. Say a command (or 'exit' to quit).\n")
 
-    while True:
-        tray.update_status("Listening ...")
-        text = listener.listen(timeout=7, phrase_time_limit=12)
+    config = section("listener")
+    timeout = config.get("timeout", 7)
+    phrase_limit = config.get("phrase_time_limit", 12)
+    services = (parser, executor, context, monitor, macros, win_mgr, app_mgr,
+                speaker, tray, listener)
 
-        if text is None:
+    while not shutdown.requested:
+        tray.update_status("Listening ..." if listener.mic_ok else "Microphone unavailable")
+        text = listener.listen(timeout=timeout, phrase_time_limit=phrase_limit)
+        if not text or shutdown.requested:
             continue
 
         tray.update_status("Processing ...")
         tray.update_speech(text)
-        print(f'   You said: "{text}"')
-
-        # Exit
-        if text in EXIT_PHRASES:
-            log.info("Exit phrase detected: '%s'", text)
-            if monitor.is_running:
-                monitor.stop()
-            tray.update_result("Shutting down ...")
+        if _handle_phrase(text, *services):
             speaker.goodbye()
-            tray.stop()
             break
-
-        # Help
-        if text in {"help", "list commands", "what can you do",
-                     "what commands do you have", "show commands",
-                     "commands", "what do you do"}:
-            cmds = parser.list_commands()
-            summary = ", ".join(cmds[:10])
-            speaker.say(f"I can do things like: {summary}, and more.")
-            listener.mute(0.8)
-            tray.update_command("help")
-            continue
-
-        if text in {"developer commands", "dev commands", "dev help"}:
-            dev_cmds = parser.list_developer_commands()
-            summary = ", ".join(dev_cmds[:8])
-            speaker.say(f"Developer commands include: {summary}.")
-            listener.mute(0.8)
-            tray.update_command("dev help")
-            continue
-
-        # v1.4 — Multi-command natural chain: split by " and " / " then "
-        # Only if the text contains " and " and isn't a known chain/macro-record
-        if _should_split(text):
-            parts = re.split(r"\s+and\s+|\s+then\s+", text)
-            if len(parts) > 1:
-                log.info("Natural chain detected: %d parts", len(parts))
-                speaker.say(f"Running {len(parts)} commands.")
-                tray.update_command(f"chain: {len(parts)} commands")
-
-                for i, part in enumerate(parts, 1):
-                    part = part.strip()
-                    if not part:
-                        continue
-                    print(f"   ⛓ Step {i}: {part}")
-                    try:
-                        _process_single(part, parser, executor, context, monitor,
-                                        macros, win_mgr, app_mgr, speaker, tray, listener)
-                    except Exception as exc:
-                        log.error("Error processing chain step '%s': %s", part, exc, exc_info=True)
-                        speaker.say("Something went wrong with that step. Skipping.")
-                    time.sleep(0.8)  # Small delay between steps
-                listener.mute(0.8)  # prevent last chain response echo
-                continue
-
-        # Single command
-        try:
-            _process_single(text, parser, executor, context, monitor,
-                            macros, win_mgr, app_mgr, speaker, tray, listener)
-        except Exception as exc:
-            log.error("Error processing command '%s': %s", text, exc, exc_info=True)
-            speaker.say("Sorry, something went wrong. Please try again.")
-            tray.update_result(f"Error: {type(exc).__name__}")
-        # Mute mic briefly after any response so TTS echo doesn't re-trigger
+        # Don't let the end of VARNA's own reply trigger the next command.
         listener.mute(0.8)
 
+    # Anything still blocking below must not keep the process alive.
+    shutdown.request()
+    if monitor.is_running:
+        monitor.stop()
+    tray.stop()
+    speaker.shutdown()
     log.info("VARNA v%s shut down cleanly.", VERSION)
-    print(f"\n👋  VARNA v{VERSION} has shut down.\n")
+    return 0
+
+
+def _handle_phrase(text: str, parser: Parser, executor: Executor,
+                   context: SessionContext, monitor: ProcessMonitor,
+                   macros: MacroManager, win_mgr: WindowManager, app_mgr: AppManager,
+                   speaker: Speaker, tray: TrayUI, listener: Listener) -> bool:
+    """Act on one recognised phrase. Returns True if VARNA should exit."""
+    services = (parser, executor, context, monitor, macros, win_mgr, app_mgr,
+                speaker, tray, listener)
+    # Speech engines add punctuation: "Exit." has to work like "exit".
+    bare = strip_edges(text)
+
+    if bare in EXIT_PHRASES:
+        log.info("Exit phrase detected: '%s'", bare)
+        tray.update_result("Shutting down ...")
+        return True
+
+    if bare in {"help", "list commands", "what commands do you have",
+                "show commands", "commands"}:
+        summary = ", ".join(parser.list_commands()[:10])
+        speaker.say(f"I can do things like: {summary}, and more.")
+        tray.update_command("help")
+        return False
+
+    if bare in {"developer commands", "dev commands", "dev help"}:
+        summary = ", ".join(parser.list_developer_commands()[:8])
+        speaker.say(f"Developer commands include: {summary}.")
+        tray.update_command("dev help")
+        return False
+
+    parts = _split_commands(text)
+    if len(parts) > 1 and not macros.has(bare):
+        log.info("Natural chain: %s", parts)
+        speaker.say(f"Running {len(parts)} commands.")
+        tray.update_command(f"chain: {len(parts)} commands")
+    else:
+        parts = [text]
+
+    for i, part in enumerate(parts):
+        if i:
+            time.sleep(0.8)  # let the previous window open and take focus
+        try:
+            _process_single(part, *services)
+        except Exception as exc:
+            log.error("Error processing '%s': %s", part, exc, exc_info=True)
+            speaker.say("Sorry, something went wrong. Please try again.")
+            tray.update_result(f"Error: {type(exc).__name__}")
+            break
+    return False
 
 
 # ====================================================================== #
-def _should_split(text: str) -> bool:
-    """Check if text should be split into multiple commands."""
-    # Don't split macro recordings
-    if text.startswith(("whenever i say", "when i say", "create macro", "save macro")):
-        return False
-    # Don't split known chain commands
-    if "and my react project" in text:
-        return False
-    # Don't split conversational queries
-    if text in ("date and time", "time and date"):
-        return False
-    # Don't split typing commands (preserve "type X and Y")
-    if text.startswith(("type ", "write ", "send ", "just type ")):
-        return False
-    # Split if contains " and " or " then "
-    return bool(re.search(r"\s+and\s+|\s+then\s+", text))
+_SPLIT_RE = re.compile(r",?\s+(?:and then|and|then)\s+")
+_COMMAND_START = re.compile(
+    r"^(?:please\s+)?(?:open|launch|start|run|close|quit|kill|exit|search|google|look up|"
+    r"find|type|write|send|just type|switch|minimi[sz]e|maximi[sz]e|restore|scroll|go|"
+    r"press|hit|play|pause|next|previous|new|reopen|refresh|reload|copy|paste|cut|undo|"
+    r"redo|save|select|delete|take|screenshot|mute|unmute|volume|increase|decrease|turn|"
+    r"show|hide|read|lock|zoom|snap|monitor|check|tell|what|scan|list|page|enter|submit)\b"
+)
+
+
+def _split_commands(text: str) -> list[str]:
+    """
+    Split "open edge and search react" into separate commands.
+
+    Splits only where the next words start a command, so "search salt and
+    pepper" stays whole. Text after type/write/send is never split.
+    """
+    text = text.strip()
+    if re.match(r"^(?:whenever|when) i say\b|^(?:create|save) macro\b", text):
+        return [text]
+    if strip_edges(text) in _DATETIME_TRIGGERS:
+        return [text]
+
+    parts: list[str] = []
+    start = 0
+    for m in _SPLIT_RE.finditer(text):
+        current = text[start:m.start()].strip()
+        if re.match(r"^(?:just )?(?:type|write|send|ask)\b", current):
+            break
+        if current and _COMMAND_START.match(current) and _COMMAND_START.match(text[m.end():]):
+            parts.append(current)
+            start = m.end()
+    parts.append(text[start:].strip())
+    return [p for p in parts if p]
 
 
 # ====================================================================== #
@@ -387,27 +470,13 @@ def _process_single(text: str, parser: Parser, executor: Executor,
 
     if not result.matched:
         # Voice interaction: tell the user clearly
-        speaker.say(f"I didn't catch that. Could you repeat the command?")
+        speaker.say("I didn't catch that. Could you repeat the command?")
         tray.update_result(f"Unknown: {text}")
         return
 
-    # --- v2.0: Voice confirmation for fuzzy/low-confidence matches ---
-    if result.voice_response and result.needs_confirmation and not result.is_repeat:
-        speaker.say(result.voice_response)
-        tray.update_result(f"Confirm: {result.matched_key}")
-        print(f"   ❓ Confirm: {result.matched_key} (confidence: {result.match_confidence:.0%})")
-        
-        confirmed = listener.ask_yes_no(timeout=6)
-        if confirmed is True:
-            speaker.say("Confirmed.")
-            result.needs_confirmation = False  # Already confirmed
-        elif confirmed is False:
-            speaker.say("Cancelled.")
-            tray.update_result("Cancelled")
-            return
-        else:
-            speaker.say("No response. Cancelled for safety.")
-            tray.update_result("Timed out")
+    # --- One confirmation gate, ahead of every handler below ---
+    if result.needs_confirmation and not result.is_repeat:
+        if not _confirm(result, speaker, tray, listener):
             return
 
     # v3.1: Log active app mode for debugging
@@ -456,6 +525,7 @@ def _process_single(text: str, parser: Parser, executor: Executor,
     # --- Dynamic close (v1.5) ---
     if result.is_dynamic_close:
         _handle_dynamic_close(result, app_mgr, speaker, tray)
+        context.update_after_command(f"close {result.close_target}", "")
         return
 
     # --- Window intelligence (v1.4 + v1.5 AppManager fallback) ---
@@ -516,41 +586,25 @@ def _process_single(text: str, parser: Parser, executor: Executor,
 
     # --- Smart Screenshot ---
     if result.is_screenshot:
-        _handle_screenshot(result, executor, speaker, tray)
+        _handle_screenshot(result, speaker, tray)
         return
 
     # --- File Search ---
     if result.is_file_search:
-        _handle_file_search(result, executor, speaker, tray)
+        _handle_file_search(result, speaker, tray)
         return
 
     # --- Macros ---
     if result.is_macro:
-        _handle_macro(result, macros, parser, executor, context, speaker, tray)
+        _handle_macro(result, macros, speaker, tray, lambda step: _process_single(
+            step, parser, executor, context, monitor, None, win_mgr, app_mgr,
+            speaker, tray, listener))
         return
 
     # --- Diagnostics (v1.6 robustness) ---
     if result.is_diagnostics:
         _handle_diagnostics(speaker, context, win_mgr, app_mgr, tray)
         return
-
-    # --- Confirmation layer ---
-    if result.needs_confirmation:
-        speaker.say(f"Are you sure you want to {result.matched_key}?")
-        print(f"   ⚠️  Dangerous: {result.matched_key}")
-        tray.update_result("Confirm?")
-
-        confirmed = listener.ask_yes_no(timeout=6)
-        if confirmed is True:
-            speaker.say("Confirmed.")
-        elif confirmed is False:
-            speaker.say("Cancelled.")
-            tray.update_result("Cancelled")
-            return
-        else:
-            speaker.say("No response. Cancelled for safety.")
-            tray.update_result("Timed out")
-            return
 
     # --- Smart search routing (v1.4) ---
     if result.is_in_tab_search and result.search_query:
@@ -573,7 +627,7 @@ def _process_single(text: str, parser: Parser, executor: Executor,
                 speaker.say("Chain completed.")
         else:
             speaker.say(f"Chain failed: {output}")
-            tray.update_result(f"Failed")
+            tray.update_result("Failed")
     else:
         ps_command = result.commands[0]
 
@@ -594,7 +648,7 @@ def _process_single(text: str, parser: Parser, executor: Executor,
                 tray.update_result("Done (no output)")
             else:
                 speaker.say(f"Something went wrong: {output}")
-                tray.update_result(f"Error")
+                tray.update_result("Error")
             context.update_after_command(result.matched_key, ps_command)
             return
 
@@ -611,7 +665,20 @@ def _process_single(text: str, parser: Parser, executor: Executor,
                 speaker.say("Done.")
         else:
             speaker.say(f"Something went wrong: {output}")
-            tray.update_result(f"Error")
+            tray.update_result("Error")
+
+
+def _confirm(result: ParseResult, speaker: Speaker, tray: TrayUI, listener: Listener) -> bool:
+    """Ask before a risky or uncertain command. Anything but a clear yes is a no."""
+    question = result.voice_response or f"Are you sure you want to {result.matched_key}?"
+    tray.update_result(f"Confirm: {result.matched_key}?")
+    speaker.say(question)
+    answer = listener.ask_yes_no(timeout=6)
+    if answer is True:
+        return True
+    speaker.say("Cancelled." if answer is False else "No clear answer. Cancelled for safety.")
+    tray.update_result("Cancelled")
+    return False
 
 
 # ====================================================================== #
@@ -754,12 +821,9 @@ def _handle_dynamic_close(result: ParseResult, app_mgr: AppManager,
         speaker.say("Which application should I close?")
         return
 
-    msg = app_mgr.close(target)
+    msg = app_mgr.close(target, result.close_process)
     speaker.say(msg)
-    if "not running" in msg.lower():
-        tray.update_result(f"{target} not running")
-    else:
-        tray.update_result(f"Closed {target}")
+    tray.update_result(msg)
 
 
 def _handle_diagnostics(speaker: Speaker, context: SessionContext, 
@@ -856,7 +920,7 @@ def _handle_window(result: ParseResult, win_mgr: WindowManager,
             speaker.say(f"I found similar apps: {msg}. Which one did you mean?")
             tray.update_result(f"Similar: {msg}")
             return
-        if act == "not_found":
+        if act in ("not_found", "error"):
             speaker.say(msg)
             tray.update_result(f"{target} not found")
             return
@@ -1051,8 +1115,6 @@ def _post_cleanup():
 # and unreliable COM-object SendKeys. This eliminates the volume-jump bug
 # where spawning PowerShell + WScript.Shell caused multiple key events.
 # ====================================================================== #
-import ctypes
-
 _VK_VOLUME_MUTE = 0xAD
 _VK_VOLUME_DOWN = 0xAE
 _VK_VOLUME_UP   = 0xAF
@@ -1563,7 +1625,6 @@ def _handle_navigation(result: ParseResult, speaker: Speaker, tray: TrayUI):
     if action == "drive":
         target = result.nav_target  # e.g. "D:\\"
         drive_letter = target[0]
-        import os
         if os.path.exists(target):
             pyautogui.hotkey("ctrl", "l")      # focus address bar
             time.sleep(0.3)
@@ -1592,9 +1653,8 @@ def _handle_navigation(result: ParseResult, speaker: Speaker, tray: TrayUI):
 
     # Known folders: Desktop, Downloads, Documents, etc. — same window
     if action == "known_folder":
-        import os
         folder_name = result.nav_target  # e.g. "Downloads"
-        folder_path = os.path.join(os.path.expanduser("~"), folder_name)
+        folder_path = str(known_folder(folder_name))
         if os.path.exists(folder_path):
             pyautogui.hotkey("ctrl", "l")      # focus address bar
             time.sleep(0.3)
@@ -1765,7 +1825,7 @@ def _try_in_tab_search(query: str, win_mgr: WindowManager,
 
     log.info("Smart search: browser '%s' is active — searching in current tab.", browser)
     speaker.say(f"Searching in current tab: {query}")
-    tray.update_result(f"In-tab search")
+    tray.update_result("In-tab search")
 
     time.sleep(0.3)
     pyautogui.hotkey("ctrl", "l")  # Focus address bar
@@ -1795,82 +1855,105 @@ def _handle_clipboard(speaker: Speaker, tray: TrayUI):
         speaker.say(f"Could not read clipboard: {exc}")
 
 
-def _handle_screenshot(result: ParseResult, executor: Executor,
-                       speaker: Speaker, tray: TrayUI):
-    """Smart screenshot with custom filename."""
-    name = result.screenshot_name or "screenshot"
-    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    filepath = os.path.join(desktop, f"{name}.png")
+def _handle_screenshot(result: ParseResult, speaker: Speaker, tray: TrayUI):
+    """Save a picture of all screens to the desktop."""
+    from PIL import ImageGrab
 
-    ps_cmd = (
-        "Add-Type -AssemblyName System.Windows.Forms; "
-        "[System.Windows.Forms.Screen]::PrimaryScreen | ForEach-Object { "
-        "$bitmap = New-Object System.Drawing.Bitmap($_.Bounds.Width, $_.Bounds.Height); "
-        "$graphics = [System.Drawing.Graphics]::FromImage($bitmap); "
-        "$graphics.CopyFromScreen($_.Bounds.Location, [System.Drawing.Point]::Empty, $_.Bounds.Size); "
-        f"$bitmap.Save('{filepath}'); "
-        f"Write-Output 'Screenshot saved to {filepath}' "
-        "}"
-    )
-
-    speaker.say(f"Taking screenshot as {name}")
-    success, output = executor.run(ps_cmd)
-    if success:
-        speaker.say(f"Screenshot saved as {name} on your desktop.")
-        tray.update_result(f"Screenshot: {name}.png")
-    else:
-        speaker.say(f"Screenshot failed: {output}")
+    name = result.screenshot_name or datetime.datetime.now().strftime("screenshot_%Y%m%d_%H%M%S")
+    folder = known_folder("Desktop")
+    path = folder / f"{name}.png"
+    number = 2
+    while path.exists():  # never overwrite an earlier screenshot
+        path = folder / f"{name}_{number}.png"
+        number += 1
+    try:
+        ImageGrab.grab(all_screens=True).save(path)
+    except OSError as exc:
+        log.error("Screenshot failed: %s", exc)
+        speaker.say("I could not take the screenshot.")
+        tray.update_result("Screenshot failed")
+        return
+    log.info("Screenshot saved: %s", path)
+    speaker.say("Screenshot saved on your desktop.")
+    tray.update_result(f"Saved: {path.name}")
 
 
-def _handle_file_search(result: ParseResult, executor: Executor,
-                        speaker: Speaker, tray: TrayUI):
-    """Search for files by natural description."""
-    query = result.file_search_query or ""
+_SEARCH_EXTENSIONS = ("pdf", "docx", "doc", "txt", "xlsx", "pptx", "png", "jpg",
+                      "mp4", "zip", "py", "js", "html", "css")
 
-    ext_filter = "*"
-    for ext in ["pdf", "doc", "docx", "txt", "xlsx", "pptx", "png", "jpg", "mp4", "zip", "py", "js", "html", "css"]:
-        if ext in query.lower():
-            ext_filter = f"*.{ext}"
-            query = query.lower().replace(ext, "").strip()
+
+def _find_files(query: str, folders=None, limit: int = 200, seconds: float = 15.0) -> list[str]:
+    """Find files in Desktop, Downloads and Documents by name, type and age."""
+    query = strip_edges(query)
+    now = datetime.datetime.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    newer_than = None
+    for phrase, moment in (("yesterday", midnight - datetime.timedelta(days=1)),
+                           ("today", midnight),
+                           ("this week", now - datetime.timedelta(days=7))):
+        if re.search(rf"\b{phrase}\b", query):
+            newer_than = moment.timestamp()
+            query = re.sub(rf"\b{phrase}\b", " ", query)
             break
 
-    time_filter = ""
-    if "yesterday" in query:
-        time_filter = "| Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-1) }"
-        query = query.replace("yesterday", "").strip()
-    elif "today" in query:
-        time_filter = "| Where-Object { $_.LastWriteTime -gt (Get-Date).Date }"
-        query = query.replace("today", "").strip()
-    elif "this week" in query:
-        time_filter = "| Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-7) }"
-        query = query.replace("this week", "").strip()
+    words = query.split()
+    extensions = [w for w in words if w in _SEARCH_EXTENSIONS]
+    words = [w for w in words if w not in _SEARCH_EXTENSIONS and w not in ("from", "file", "files")]
+    if not words and not extensions and newer_than is None:
+        return []
 
-    name_filter = f"*{query}*" if query else ext_filter
-    search_paths = ["$env:USERPROFILE\\Desktop", "$env:USERPROFILE\\Downloads", "$env:USERPROFILE\\Documents"]
-    ps_cmd = "; ".join([
-        f"Get-ChildItem -Path {p} -Filter '{name_filter}' -Recurse -ErrorAction SilentlyContinue {time_filter} "
-        f"| Select-Object Name, Length, LastWriteTime, FullName | Format-Table -AutoSize"
-        for p in search_paths
-    ])
+    deadline = time.monotonic() + seconds
+    found: list[str] = []
+    for folder in folders or [known_folder(n) for n in ("Desktop", "Downloads", "Documents")]:
+        for root, dirs, names in os.walk(folder):
+            if time.monotonic() > deadline or len(found) >= limit:
+                return found
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "node_modules"]
+            for filename in names:
+                lower = filename.lower()
+                if extensions and not lower.endswith(tuple(f".{e}" for e in extensions)):
+                    continue
+                if not all(w in lower for w in words):
+                    continue
+                full = os.path.join(root, filename)
+                try:
+                    if newer_than and os.path.getmtime(full) < newer_than:
+                        continue
+                except OSError:
+                    continue
+                found.append(full)
+    return found
 
-    speaker.say(f"Searching for {result.file_search_query}")
+
+def _handle_file_search(result: ParseResult, speaker: Speaker, tray: TrayUI):
+    """Search the user's folders for files by natural description."""
+    query = result.file_search_query or ""
+    speaker.say(f"Searching for {query}")
     tray.update_result("Searching ...")
-    success, output = executor.run(ps_cmd)
-
-    if success and output and output.strip() and output.strip() != "Command executed successfully.":
-        print(f"   🔍 Results:\n{output[:500]}\n")
-        lines = [l for l in output.strip().split("\n") if l.strip() and not l.startswith("-") and not l.startswith("Name")]
-        speaker.say(f"Found {len(lines)} files. Check the console.")
-        tray.update_result(f"Search: {len(lines)} files")
-    else:
+    files = _find_files(query)
+    if not files:
         speaker.say("No files found.")
         tray.update_result("No results")
+        return
+    for path in files[:20]:
+        log.info("Found file: %s", path)
+    first = os.path.basename(files[0])
+    count = f"{len(files)} file{'s' if len(files) != 1 else ''}"
+    speaker.say(f"Found {count}. The first one is {first}.")
+    tray.update_result(f"{count}: {first}")
 
 
-def _handle_macro(result: ParseResult, macros: MacroManager, parser: Parser,
-                  executor: Executor, context: SessionContext,
-                  speaker: Speaker, tray: TrayUI):
-    """Handle macro record / play / list / delete."""
+def _handle_macro(result: ParseResult, macros: MacroManager | None,
+                  speaker: Speaker, tray: TrayUI, run_step):
+    """
+    Handle macro record / play / list / delete.
+
+    run_step executes one step like a spoken command, including the
+    confirmation for risky ones.
+    """
+    if macros is None:
+        speaker.say("A macro cannot contain macro commands.")
+        return
     if result.macro_action == "list":
         names = macros.list_all()
         if names:
@@ -1897,28 +1980,11 @@ def _handle_macro(result: ParseResult, macros: MacroManager, parser: Parser,
             return
         speaker.say(f"Running macro: {result.macro_name}")
         tray.update_result(f"Playing: {result.macro_name}")
-        for i, step_name in enumerate(steps, 1):
-            step_result = parser.parse(step_name, context=context)
-            if step_result.matched and step_result.commands:
-                for cmd in step_result.commands:
-                    success, output = executor.run(cmd)
-                    if success:
-                        context.update_after_command(step_name, cmd)
-                    else:
-                        speaker.say(f"Step {i} failed: {output}")
-                        return
-            elif step_result.is_window:
-                from window_manager import WindowManager
-                wm = WindowManager()
-                if step_result.window_action == "smart_open" and step_result.window_target:
-                    wm.smart_open(step_result.window_target)
-                    context.update_after_command(step_name, f"Start-Process {step_result.window_target}")
-            else:
-                speaker.say(f"Step {i} not recognised: {step_name}")
-                return
+        for step in steps:
+            run_step(step)
             time.sleep(0.5)
         speaker.say(f"Macro {result.macro_name} completed.")
-        tray.update_result(f"Macro done")
+        tray.update_result("Macro done")
 
 
 def _handle_monitor(result: ParseResult, monitor: ProcessMonitor,
@@ -1934,11 +2000,10 @@ def _handle_monitor(result: ParseResult, monitor: ProcessMonitor,
         tray.update_result("Monitor stopped")
     elif result.monitor_action == "check" and result.monitor_process:
         status = monitor.get_status(result.monitor_process)
-        speaker.say(f"Here is the status of {result.monitor_process}." if "not running" not in status.lower()
-                    else f"{result.monitor_process} is not running.")
+        speaker.say(status)
         tray.update_result(f"Monitor: {result.monitor_process}")
 
 
 # ====================================================================== #
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

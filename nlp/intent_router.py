@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Intent Pre-Classification Router
+VARNA - Intent Pre-Classification Router
 Lightweight classifier that routes commands to specific handlers
 before running full NLP pipeline.
 

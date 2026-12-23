@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Intent Scoring Engine
+VARNA - Intent Scoring Engine
 Weighted scoring system for intelligent command matching.
 
 Replaces rigid thresholds with weighted composite scoring:

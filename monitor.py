@@ -1,12 +1,13 @@
 """
-VARNA v2.3 - Process Monitor
+VARNA - Process Monitor
 Monitors a named process in a background thread and alerts
 via TTS when memory usage exceeds a configurable threshold.
 """
 
 import threading
-import subprocess
-import time
+
+import psutil
+
 from utils.logger import get_logger
 
 log = get_logger(__name__)
@@ -124,62 +125,30 @@ class ProcessMonitor:
 
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _get_memory_usage(process_name: str) -> float | None:
-        """
-        Get total WorkingSet memory (MB) for all instances of a process.
+    def _memory_and_count(process_name: str) -> tuple[float, int]:
+        """Total memory in MB and number of processes with this name."""
+        wanted = process_name.lower().removesuffix(".exe")
+        total, count = 0, 0
+        for proc in psutil.process_iter(["name", "memory_info"]):
+            name = (proc.info["name"] or "").lower().removesuffix(".exe")
+            if name == wanted and proc.info["memory_info"]:
+                total += proc.info["memory_info"].rss
+                count += 1
+        return total / (1024 * 1024), count
 
-        Returns:
-            Memory in MB, or None if the process is not running.
-        """
-        ps_cmd = (
-            f"(Get-Process -Name '{process_name}' -ErrorAction SilentlyContinue "
-            f"| Measure-Object WorkingSet -Sum).Sum"
-        )
-
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            output = result.stdout.strip()
-            if output and output != "":
-                total_bytes = float(output)
-                return total_bytes / (1024 * 1024)
-            return None
-
-        except (subprocess.TimeoutExpired, ValueError, Exception) as exc:
-            log.error("Failed to query process '%s': %s", process_name, exc)
-            return None
+    @classmethod
+    def _get_memory_usage(cls, process_name: str) -> float | None:
+        """Total memory (MB) of all instances, or None if not running."""
+        memory_mb, count = cls._memory_and_count(process_name)
+        return memory_mb if count else None
 
     # ------------------------------------------------------------------ #
     def get_status(self, process_name: str | None = None) -> str:
-        """
-        Get a one-shot memory and CPU report for a process.
-        Used for non-monitoring queries.
-        """
+        """One-shot memory report for a process, phrased for speech."""
         name = process_name or self._process_name
         if not name:
             return "No process specified."
-
-        ps_cmd = (
-            f"Get-Process -Name '{name}' -ErrorAction SilentlyContinue | "
-            f"Select-Object Name, "
-            f"@{{N='CPU_Seconds';E={{[math]::Round($_.CPU,2)}}}}, "
-            f"@{{N='Memory_MB';E={{[math]::Round($_.WorkingSet/1MB,2)}}}} | "
-            f"Format-Table -AutoSize | Out-String"
-        )
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            output = result.stdout.strip()
-            return output if output else f"Process '{name}' is not running."
-        except Exception as exc:
-            return f"Error querying process: {exc}"
+        memory_mb, count = self._memory_and_count(name)
+        if not count:
+            return f"{name} is not running."
+        return f"{name} is using {memory_mb:.0f} megabytes in {count} process{'es' if count > 1 else ''}."

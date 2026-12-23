@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Sunflower Tray UI
+VARNA - Sunflower Tray UI
 A polished, self-contained floating sunflower that expands into a
 status panel on click.
 
@@ -9,19 +9,22 @@ Default state:
 
 Expanded state:
   - Sunflower enlarges; a dark card slides open beside it showing
-    VARNA v2.3 header, status, recognised speech, command, and result.
+    VARNA header, status, recognised speech, command, and result.
   - Click the sunflower again (or the close button) to collapse.
 
 No emojis are used in the UI chrome — all labels are plain text.
 Runs in a background thread alongside the main voice loop.
 """
 
-import os
-import sys
+import gc
 import threading
 import tkinter as tk
 from pathlib import Path
+from typing import Callable
+
 from utils.logger import get_logger
+from utils.paths import resource_path
+from version import __version__
 
 log = get_logger(__name__)
 
@@ -36,12 +39,8 @@ except ImportError:
 
 
 def _resolve_asset(name: str) -> Path:
-    """Return the path to an asset file, handling both dev and frozen (PyInstaller) modes."""
-    if getattr(sys, "frozen", False):
-        base = Path(sys.executable).parent / "_internal"
-    else:
-        base = Path(__file__).parent
-    return base / "assets" / name
+    """Return the path to a bundled asset file."""
+    return resource_path("assets", name)
 
 
 # ── Colour palette (aligned with the website) ──────────────────────── #
@@ -67,7 +66,13 @@ class TrayUI:
     Thread-safe: call update_*() methods from any thread.
     """
 
-    def __init__(self):
+    def __init__(self, on_exit: Callable[[], None] | None = None):
+        """
+        Args:
+            on_exit: Called when the user picks Exit in a menu.
+        """
+        self._on_exit = on_exit
+        self._closed = False
         self._thread: threading.Thread | None = None
         self._root: tk.Tk | None = None
         self._tray: "pystray.Icon | None" = None
@@ -103,43 +108,75 @@ class TrayUI:
         self._thread.start()
         log.info("Tray UI thread started.")
 
+    def _on_ui(self, func: Callable[[], None]) -> None:
+        """Run func on the UI thread. Does nothing once the UI is gone."""
+        if self._closed or not self._root:
+            return
+        try:
+            self._root.after(0, func)
+        except (RuntimeError, tk.TclError) as exc:
+            log.debug("UI update skipped: %s", exc)
+
+    def _set_var(self, var_name: str, text: str) -> None:
+        var = getattr(self, var_name)
+        if var is not None:
+            self._on_ui(lambda: var.set(text))
+
     def update_status(self, text: str) -> None:
         self._status_text = text
-        if self._root and self._sv_status:
-            self._root.after(0, lambda: self._sv_status.set(text))
+        self._set_var("_sv_status", text)
 
     def update_speech(self, text: str) -> None:
         self._last_speech = text
-        if self._root and self._sv_speech:
-            self._root.after(0, lambda: self._sv_speech.set(text))
+        self._set_var("_sv_speech", text)
 
     def update_command(self, text: str) -> None:
         self._last_command = text
-        if self._root and self._sv_command:
-            self._root.after(0, lambda: self._sv_command.set(text))
+        self._set_var("_sv_command", text)
 
     def update_result(self, text: str) -> None:
         self._last_result = text
-        if self._root and self._sv_result:
-            self._root.after(0, lambda: self._sv_result.set(text))
+        self._set_var("_sv_result", text)
 
     def stop(self) -> None:
+        """Remove the overlay and the tray icon. Safe to call more than once."""
+        if self._closed:
+            return
         if self._tray:
             try:
                 self._tray.stop()
-            except Exception:
-                pass
-        if self._root:
-            try:
-                self._root.after(0, self._root.destroy)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Tray icon stop: %s", exc)
+        self._on_ui(self._destroy)
+        self._closed = True
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
         log.info("Tray UI stopped.")
+
+    def _destroy(self) -> None:
+        if self._pulse_after_id:
+            self._root.after_cancel(self._pulse_after_id)
+        self._root.destroy()
 
     # ================================================================ #
     # Build UI
     # ================================================================ #
     def _run_ui(self) -> None:
+        try:
+            self._build_and_run()
+        except Exception as exc:
+            # The assistant works without its overlay.
+            log.error("Overlay failed: %s", exc)
+        finally:
+            self._closed = True
+            # Tk objects must be freed on the thread that created them.
+            self._sv_status = self._sv_speech = self._sv_command = self._sv_result = None
+            self._img_small = self._img_large = None
+            self._sunflower_label = self._card_frame = self._status_dot = None
+            self._container = self._root = None
+            gc.collect()
+
+    def _build_and_run(self) -> None:
         self._root = tk.Tk()
         self._root.title("VARNA")
         self._root.attributes("-topmost", True)
@@ -168,17 +205,20 @@ class TrayUI:
         # Sunflower button
         self._sunflower_label = tk.Label(
             self._container,
-            image=self._img_small,
+            image=self._img_small or "",
+            text="" if self._img_small else "V",
+            font=("Segoe UI", 22, "bold"),
+            fg=_ACCENT,
             bg=_BG,
             cursor="hand2",
         )
         self._sunflower_label.pack(side=tk.RIGHT, anchor="ne", padx=2, pady=2)
-        self._sunflower_label.bind("<Button-1>", self._toggle_expand)
         self._sunflower_label.bind("<Button-3>", self._on_right_click)
 
         # Dragging on sunflower
-        self._sunflower_label.bind("<ButtonPress-1>", self._start_drag, add="+")
+        self._sunflower_label.bind("<ButtonPress-1>", self._start_drag)
         self._sunflower_label.bind("<B1-Motion>", self._do_drag)
+        self._sunflower_label.bind("<ButtonRelease-1>", self._end_drag)
 
         # Build the card (hidden initially)
         self._build_card()
@@ -240,7 +280,7 @@ class TrayUI:
             fg=_ACCENT, bg=_BG_CARD, anchor="w"
         ).pack(side=tk.LEFT)
         tk.Label(
-            hdr_frame, text="v2.3", font=("Segoe UI", 10),
+            hdr_frame, text=f"v{__version__}", font=("Segoe UI", 10),
             fg=_TEXT_DIM, bg=_BG_CARD, anchor="w", padx=4
         ).pack(side=tk.LEFT, pady=4)
 
@@ -264,8 +304,6 @@ class TrayUI:
         self._sv_result  = tk.StringVar(value=self._last_result)
 
         # ── Status ──
-        self._status_dot = tk.Canvas(inner, width=10, height=10, bg=_BG_CARD,
-                                      highlightthickness=0)
         status_row = tk.Frame(inner, bg=_BG_CARD)
         status_row.pack(fill=tk.X, pady=(0, 5))
         self._status_dot = tk.Canvas(status_row, width=10, height=10, bg=_BG_CARD,
@@ -363,10 +401,19 @@ class TrayUI:
         self._drag_moved = False
 
     def _do_drag(self, event):
+        dx = abs(event.x_root - self._root.winfo_x() - self._drag_x)
+        dy = abs(event.y_root - self._root.winfo_y() - self._drag_y)
+        if not self._drag_moved and dx + dy < 4:
+            return  # ignore a shaky click
         x = event.x_root - self._drag_x
         y = event.y_root - self._drag_y
         self._root.geometry(f"+{x}+{y}")
         self._drag_moved = True
+
+    def _end_drag(self, event):
+        """A press without movement is a click, a drag must not open the panel."""
+        if not self._drag_moved:
+            self._toggle_expand()
 
     # ================================================================ #
     # Pulse animation (subtle glow on the status dot)
@@ -443,15 +490,15 @@ class TrayUI:
             return img
 
     def _show_overlay(self, *_):
-        if self._root:
-            self._root.after(0, self._root.deiconify)
+        self._on_ui(lambda: self._root.deiconify())
 
     def _hide_overlay(self, *_):
-        if self._root:
-            self._root.after(0, self._root.withdraw)
+        self._on_ui(lambda: self._root.withdraw())
 
     def _exit_from_tray(self, *_):
-        if self._tray:
-            self._tray.stop()
-        if self._root:
-            self._root.after(0, self._root.destroy)
+        """End the whole assistant, not just the overlay."""
+        log.info("Exit chosen from the menu.")
+        if self._on_exit:
+            self._on_exit()
+        else:
+            threading.Thread(target=self.stop, daemon=True).start()

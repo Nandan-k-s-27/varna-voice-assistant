@@ -1,313 +1,193 @@
 """
-VARNA v2.3 - Speech-to-Text Listener
-Uses the `speech_recognition` library for microphone capture
-with offline STT (Whisper/Vosk) or Google fallback.
+VARNA - Speech-to-Text Listener
+Captures one phrase at a time from the microphone and transcribes it once.
+
+Audio is transcribed on this PC. It is only ever sent to Google if the user
+sets "allow_cloud_fallback" to true in the "stt" section of config.json.
 """
 
-import json
+import re
 import time
-from pathlib import Path
+
 import speech_recognition as sr
+
+from transcript import clean_transcript
+from utils.config import section
 from utils.logger import get_logger
 
 log = get_logger(__name__)
 
-# Try to import offline STT engine
-_OFFLINE_STT_AVAILABLE = False
-_stt_engine = None
+_YES = ("yes", "yeah", "yep", "confirm", "confirmed", "do it", "go ahead",
+        "sure", "okay", "ok", "affirmative", "proceed")
+_NO = ("no", "nope", "not", "cancel", "stop", "don't", "dont", "do not", "never",
+       "nevermind", "abort", "wait")
 
 
-def _init_stt_engine():
-    """Initialize the offline STT engine."""
-    global _OFFLINE_STT_AVAILABLE, _stt_engine
-    try:
-        from stt_engine import get_stt_engine
-        _stt_engine = get_stt_engine()
-        _OFFLINE_STT_AVAILABLE = _stt_engine.is_available()
-        if _OFFLINE_STT_AVAILABLE:
-            log.info("Offline STT engine initialized")
-        else:
-            log.warning("Offline STT engine not available, using Google fallback")
-    except ImportError as e:
-        log.warning("Offline STT not available: %s", e)
-        _OFFLINE_STT_AVAILABLE = False
-    except Exception as e:
-        log.warning("Failed to initialize offline STT: %s", e)
-        _OFFLINE_STT_AVAILABLE = False
+def _contains(text: str, phrases) -> bool:
+    return any(re.search(rf"\b{re.escape(p)}\b", text) for p in phrases)
 
-# Wake-word phrases that activate VARNA
-WAKE_WORDS = {"hey varna", "hi varna", "hello varna", "ok varna", "varna"}
+
+def interpret_yes_no(text: str | None) -> bool | None:
+    """
+    Turn a spoken reply into True, False or None (unclear).
+
+    Whole words only, and any refusal wins: "no, don't do it" is a no.
+    """
+    if not text:
+        return None
+    text = text.lower().replace("’", "'")
+    if _contains(text, _NO):
+        return False
+    if _contains(text, _YES):
+        return True
+    return None
 
 
 class Listener:
     """Captures microphone audio and returns transcribed text."""
 
-    def __init__(self, energy_threshold: int = 300, pause_threshold: float = 1.0):
-        """
-        Initialise the recogniser and microphone.
+    _MAX_BACKOFF = 15.0
 
-        Args:
-            energy_threshold: Mic sensitivity (raise in noisy rooms).
-            pause_threshold: Seconds of silence before a phrase is considered complete.
-        """
+    def __init__(self, energy_threshold: int | None = None,
+                 pause_threshold: float | None = None):
+        config = section("listener")
         self.recogniser = sr.Recognizer()
-        self.recogniser.energy_threshold = energy_threshold
-        self.recogniser.pause_threshold = pause_threshold
-        # Disable dynamic threshold — TTS output causes it to spike and then
-        # the subsequent listen picks up echoes of VARNA's own speech.
+        self.recogniser.energy_threshold = (
+            config.get("energy_threshold", 300) if energy_threshold is None else energy_threshold)
+        self.recogniser.pause_threshold = (
+            config.get("pause_threshold", 0.8) if pause_threshold is None else pause_threshold)
+        # A dynamic threshold spikes on VARNA's own voice and then misses speech.
         self.recogniser.dynamic_energy_threshold = False
 
-        # Post-TTS mute: prevent picking up echo from speakers.
-        self._muted_until: float = 0.0
+        self.allow_cloud = bool(section("stt").get("allow_cloud_fallback", False))
+        self.mic = None
+        self._engine = None
+        self._muted_until = 0.0
+        self._mic_failures = 0
 
-        # Dedup: skip re-processing the identical phrase within a short window.
-        self._last_heard_text: str = ""
-        self._last_heard_time: float = 0.0
-
-        # Verify that a microphone is available
         try:
             self.mic = sr.Microphone()
-            log.info("Microphone initialised successfully.")
-        except OSError as exc:
+        except (OSError, AttributeError) as exc:
             log.error("No microphone found: %s", exc)
             raise RuntimeError(
-                "Microphone not found. Please connect a microphone and try again."
+                "Microphone not found. Please connect a microphone and start VARNA again."
             ) from exc
 
     # ------------------------------------------------------------------ #
-    def mute(self, seconds: float = 1.0) -> None:
-        """
-        Block the listener for `seconds` after TTS output.
+    def load_engine(self) -> bool:
+        """Load the offline speech engine. Returns False if it is unavailable."""
+        if self._engine is None:
+            try:
+                from stt_engine import get_stt_engine
+                self._engine = get_stt_engine()
+            except Exception as exc:
+                log.error("Offline speech engine failed to start: %s", exc)
+                return False
+        return self._engine.is_available()
 
-        Call this immediately after every speaker.say() to prevent the
-        microphone from picking up speaker echo and re-processing it.
-        """
-        self._muted_until = time.time() + seconds
-        log.debug("Mic muted for %.1f s to prevent TTS echo", seconds)
+    @property
+    def can_transcribe(self) -> bool:
+        return self.allow_cloud or self.load_engine()
+
+    @property
+    def mic_ok(self) -> bool:
+        return self._mic_failures == 0
 
     # ------------------------------------------------------------------ #
+    def mute(self, seconds: float = 1.0) -> None:
+        """Ignore the microphone briefly so VARNA does not hear itself."""
+        self._muted_until = time.monotonic() + seconds
+
+    def _wait_out_mute(self) -> None:
+        remaining = self._muted_until - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
     def calibrate(self, duration: float = 1.0) -> None:
         """Adjust for ambient noise (run once at startup)."""
-        log.info("Calibrating for ambient noise (%.1f s) …", duration)
-        with self.mic as source:
-            self.recogniser.adjust_for_ambient_noise(source, duration=duration)
-        log.info(
-            "Calibration complete. Energy threshold = %d",
-            self.recogniser.energy_threshold,
-        )
+        try:
+            with self.mic as source:
+                self.recogniser.adjust_for_ambient_noise(source, duration=duration)
+        except (OSError, AttributeError) as exc:
+            log.warning("Calibration skipped, microphone unavailable: %s", exc)
+            return
+        # In a silent room calibration drops close to zero and then everything
+        # counts as speech, so keep a sensible minimum.
+        self.recogniser.energy_threshold = max(self.recogniser.energy_threshold, 100)
+        log.info("Calibrated. Energy threshold = %d", self.recogniser.energy_threshold)
 
     # ------------------------------------------------------------------ #
-    def listen_for_wake_word(self, timeout: int = 3, phrase_time_limit: int = 4) -> bool:
-        """
-        Listen for a wake-word phrase (e.g. "hey varna").
-
-        Uses a short listening window to stay responsive and low-power.
-
-        Args:
-            timeout: Max seconds to wait for speech to start.
-            phrase_time_limit: Max seconds for the entire phrase.
-
-        Returns:
-            True if a wake-word was detected, False otherwise.
-        """
+    def _capture(self, timeout: float, phrase_time_limit: float):
+        """Record one phrase. Returns None on silence or microphone trouble."""
+        self._wait_out_mute()
         try:
             with self.mic as source:
                 audio = self.recogniser.listen(
-                    source, timeout=timeout, phrase_time_limit=phrase_time_limit
-                )
-
-            text = self._recognize_audio(audio)
-            if not text:
-                return False
-            
-            text = text.lower().strip()
-            log.debug("Wake-word listener heard: '%s'", text)
-
-            # Check if any wake word is present in what was said
-            for wake in WAKE_WORDS:
-                if wake in text:
-                    log.info("Wake-word detected: '%s' in '%s'", wake, text)
-                    return True
-
-            log.debug("Not a wake-word: '%s'", text)
-            return False
-
+                    source, timeout=timeout, phrase_time_limit=phrase_time_limit)
         except sr.WaitTimeoutError:
-            return False
-        except sr.UnknownValueError:
-            return False
-        except sr.RequestError as exc:
-            log.error("Speech recognition service error: %s", exc)
-            return False
-        except Exception as exc:
-            log.error("Unexpected wake-word listener error: %s", exc)
-            return False
-
-    # ------------------------------------------------------------------ #
-    def listen(self, timeout: int = 5, phrase_time_limit: int = 8) -> str | None:
-        """
-        Listen for a single phrase and return the transcribed text.
-
-        Args:
-            timeout: Max seconds to wait for speech to start.
-            phrase_time_limit: Max seconds for the entire phrase.
-
-        Returns:
-            Lowercase transcribed string, or None on failure.
-        """
-        # --- Post-TTS mute: wait out the echo window ---
-        remaining = self._muted_until - time.time()
-        if remaining > 0:
-            log.debug("Mic muted — skipping listen (%.2f s remaining)", remaining)
-            time.sleep(min(remaining, timeout))
+            self._mic_failures = 0
             return None
+        except (OSError, AttributeError) as exc:
+            # speech_recognition raises AttributeError when the device vanished.
+            self._recover_microphone(exc)
+            return None
+        self._mic_failures = 0
+        return audio
 
-        log.info("Listening …")
+    def _recover_microphone(self, exc: Exception) -> None:
+        """Back off and reopen the default microphone after a device error."""
+        self._mic_failures += 1
+        delay = min(0.5 * 2 ** (self._mic_failures - 1), self._MAX_BACKOFF)
+        if self._mic_failures <= 3 or self._mic_failures % 20 == 0:
+            log.error("Microphone unavailable (attempt %d): %s", self._mic_failures, exc)
+        time.sleep(delay)
         try:
-            with self.mic as source:
-                audio = self.recogniser.listen(
-                    source, timeout=timeout, phrase_time_limit=phrase_time_limit
-                )
+            self.mic = sr.Microphone()
+        except (OSError, AttributeError):
+            pass  # still unplugged, try again on the next call
 
-            log.info("Processing audio …")
-            text = self._recognize_audio(audio)
-            if text:
-                text = text.lower().strip()
-
-                # --- Dedup: drop exact repeat within 2 seconds ---
-                now = time.time()
-                if text == self._last_heard_text and (now - self._last_heard_time) < 2.0:
-                    log.debug("Dedup: ignoring repeated phrase '%s'", text)
-                    return None
-                self._last_heard_text = text
-                self._last_heard_time = now
-
-                log.info("Recognised: \"%s\"", text)
-            return text
-
-        except sr.WaitTimeoutError:
-            log.debug("No speech detected within timeout.")
-            return None
-        except sr.UnknownValueError:
-            log.warning("Could not understand audio.")
-            return None
-        except sr.RequestError as exc:
-            log.error("Speech recognition service error: %s", exc)
-            return None
-        except Exception as exc:
-            log.error("Unexpected listener error: %s", exc)
-            return None
-
-    # ------------------------------------------------------------------ #
-    def _recognize_audio(self, audio) -> str | None:
-        """
-        Recognize audio using configured STT engine.
-        
-        Tries offline engine first (Whisper/Vosk), falls back to Google.
-        
-        Args:
-            audio: AudioData from speech_recognition.
-        
-        Returns:
-            Transcribed text or None.
-        """
-        global _OFFLINE_STT_AVAILABLE, _stt_engine
-        
-        # Initialize STT engine on first use (lazy loading)
-        if _stt_engine is None:
-            _init_stt_engine()
-        
-        # Try offline STT first
-        if _OFFLINE_STT_AVAILABLE and _stt_engine is not None:
+    def _transcribe(self, audio) -> str | None:
+        """Transcribe one recording exactly once."""
+        raw = None
+        if self.load_engine():
+            raw = self._engine.transcribe(audio)
+        elif self.allow_cloud:
             try:
-                result = _stt_engine.transcribe(audio)
-                if result:
-                    log.debug("Offline STT recognized: '%s'", result)
-                    return result
-                log.debug("Offline STT returned empty, trying Google fallback")
-            except Exception as e:
-                log.warning("Offline STT error: %s, falling back to Google", e)
-        
-        # Fallback to Google
-        try:
-            return self.recogniser.recognize_google(audio)
-        except sr.UnknownValueError:
-            return None
-        except sr.RequestError as e:
-            log.error("Google API error: %s", e)
-            return None
+                raw = self.recogniser.recognize_google(audio)
+            except sr.UnknownValueError:
+                raw = None
+            except sr.RequestError as exc:
+                log.error("Google speech error: %s", exc)
+        text = clean_transcript(raw)
+        if raw and raw != text:
+            log.info("Transcript cleaned: %r -> %r", raw, text)
+        return text
 
     # ------------------------------------------------------------------ #
-    def ask_yes_no(self, timeout: int = 6, phrase_time_limit: int = 5) -> bool | None:
-        """
-        Listen for a yes/no confirmation response.
-
-        Returns:
-            True  → user said yes / confirm / do it / go ahead
-            False → user said no / cancel / stop / never mind
-            None  → timeout or unrecognised response
-        """
-        YES_WORDS = {"yes", "yeah", "yep", "confirm", "do it", "go ahead", "sure", "okay", "ok", "affirmative"}
-        NO_WORDS = {"no", "nope", "cancel", "stop", "don't", "dont", "never mind", "nevermind", "abort"}
-
-        log.info("Waiting for yes/no confirmation …")
+    def listen(self, timeout: float = 5, phrase_time_limit: float = 8) -> str | None:
+        """Listen for one phrase and return it in lowercase, or None."""
         try:
-            with self.mic as source:
-                audio = self.recogniser.listen(
-                    source, timeout=timeout, phrase_time_limit=phrase_time_limit
-                )
-
-            text = self._recognize_audio(audio)
-            if not text:
-                log.warning("Could not understand confirmation audio.")
+            audio = self._capture(timeout, phrase_time_limit)
+            if audio is None:
                 return None
-            
-            text = text.lower().strip()
-            log.info("Confirmation response: '%s'", text)
-
-            # Check for yes
-            for word in YES_WORDS:
-                if word in text:
-                    log.info("Confirmed: YES")
-                    return True
-
-            # Check for no
-            for word in NO_WORDS:
-                if word in text:
-                    log.info("Confirmed: NO")
-                    return False
-
-            log.warning("Unrecognised confirmation response: '%s'", text)
-            return None
-
-        except sr.WaitTimeoutError:
-            log.info("Confirmation timed out.")
-            return None
-        except sr.UnknownValueError:
-            log.warning("Could not understand confirmation audio.")
-            return None
-        except sr.RequestError as exc:
-            log.error("Speech recognition service error: %s", exc)
-            return None
+            text = self._transcribe(audio)
         except Exception as exc:
-            log.error("Unexpected error in ask_yes_no: %s", exc)
+            log.error("Unexpected listener error: %s", exc, exc_info=True)
+            time.sleep(0.5)
             return None
+        if text:
+            log.info('Recognised: "%s"', text)
+        return text
 
-    # ------------------------------------------------------------------ #
-    def get_stt_status(self) -> dict:
+    def ask_yes_no(self, timeout: float = 6, phrase_time_limit: float = 5) -> bool | None:
         """
-        Get status of STT engine.
-        
-        Returns:
-            Dict with STT engine status info.
+        Listen for a confirmation.
+
+        Returns True for yes, False for no, None for silence or anything else.
         """
-        global _OFFLINE_STT_AVAILABLE, _stt_engine
-        
-        if _stt_engine is None:
-            _init_stt_engine()
-        
-        return {
-            "offline_available": _OFFLINE_STT_AVAILABLE,
-            "engine_type": type(_stt_engine).__name__ if _stt_engine else "Google",
-            "fallback": "Google" if not _OFFLINE_STT_AVAILABLE else None
-        }
+        # Don't let the end of "Confirm?" from the speakers answer the question.
+        self.mute(0.5)
+        reply = self.listen(timeout=timeout, phrase_time_limit=phrase_time_limit)
+        answer = interpret_yes_no(reply)
+        log.info("Confirmation: %r -> %s", reply, answer)
+        return answer

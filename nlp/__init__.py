@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Enhanced NLP Package
+VARNA - Enhanced NLP Package
 Provides layered natural language processing for command recognition.
 
 Architecture:
@@ -18,7 +18,6 @@ Usage:
 
 from .normalizer import TextNormalizer, clean_text
 from .fuzzy_matcher import FuzzyMatcher, phonetic_match
-from .semantic_matcher import SemanticMatcher
 
 __all__ = [
     "NLPProcessor",
@@ -28,6 +27,14 @@ __all__ = [
     "clean_text",
     "phonetic_match",
 ]
+
+
+def __getattr__(name: str):
+    # Importing sentence-transformers takes ~10 s, so only do it on demand.
+    if name == "SemanticMatcher":
+        from .semantic_matcher import SemanticMatcher
+        return SemanticMatcher
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class NLPProcessor:
@@ -77,6 +84,7 @@ class NLPProcessor:
         """Lazy-load semantic matcher."""
         if self.semantic_matcher is None and self.use_semantic:
             try:
+                from .semantic_matcher import SemanticMatcher
                 self.semantic_matcher = SemanticMatcher(
                     threshold=self.semantic_threshold
                 )

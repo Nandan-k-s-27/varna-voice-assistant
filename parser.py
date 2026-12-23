@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Command Parser
+VARNA - Command Parser
 Maps spoken text to safe, whitelisted PowerShell commands.
 
 Matching strategy (in order):
@@ -28,17 +28,29 @@ Matching strategy (in order):
 
 import json
 import re
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_plus
 from utils.logger import get_logger
+from utils.paths import resource_path
 from nlp import TextNormalizer
 from command_safety import get_safety_engine, CommandSafetyEngine, IntentCategory
 
 log = get_logger(__name__)
 
-_COMMANDS_FILE = Path(__file__).resolve().parent / "commands.json"
+_COMMANDS_FILE = resource_path("commands.json")
+
+# Anything that can lose work, delete data or end the session is confirmed,
+# whichever phrase triggered it and however it was matched.
+_DESTRUCTIVE_COMMAND = re.compile(
+    r"Stop-Computer|Restart-Computer|\bshutdown(?:\.exe)?\s+/|SetSuspendState|"
+    r"Clear-RecycleBin|Remove-Item|Format-Volume|"
+    r"MainWindowTitle.*Stop-Process|Stop-Process -Name node\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_DESTRUCTIVE_KEYS = frozenset({"permanent_delete", "close_all_tabs"})
+_FORCE_STOP = re.compile(r"^Stop-Process -Name ([\w.\-]+) -Force -ErrorAction SilentlyContinue$")
+_CLOSE_PHRASE = re.compile(r"^(?:close|quit|kill|stop|exit|shut)\s+(.+)$")
 
 # Instantiate the NLP normalizer and safety engine
 _nlp = TextNormalizer()
@@ -86,6 +98,7 @@ class ParseResult:
     app_scan_action: str | None = None     # "scan" | "list"
     is_dynamic_close: bool = False         # close any app via psutil
     close_target: str | None = None        # app name to close
+    close_process: str | None = None       # its process name, if known
     is_key_press: bool = False             # press a keyboard key
     key_name: str | None = None            # "enter" | "escape" | "tab" | "backspace" | "delete"
     # v2.3 fix
@@ -461,12 +474,47 @@ class Parser:
     def parse(self, text: str, context=None, macro_manager=None) -> ParseResult:
         """
         Match text against the whitelist with NLP preprocessing.
+
+        Every result passes through the same safety step, so no matching rule
+        can skip a required confirmation.
         """
+        return self._finalize(self._parse(text, context, macro_manager))
+
+    def _finalize(self, result: ParseResult) -> ParseResult:
+        if not result.matched:
+            return result
+
+        # Close apps through AppManager, which lets them save their work,
+        # instead of the force-kill commands in commands.json.
+        close = _CLOSE_PHRASE.match(result.matched_key)
+        if close and len(result.commands) == 1 and not result.is_chain:
+            stop = _FORCE_STOP.match(result.commands[0])
+            if stop and stop.group(1).lower() != "node":
+                result.is_dynamic_close = True
+                result.close_target = close.group(1)
+                result.close_process = stop.group(1).lower()
+                result.commands = []
+
+        if (result.matched_key in self.dangerous
+                or result.key_name in _DESTRUCTIVE_KEYS
+                or any(_DESTRUCTIVE_COMMAND.search(c) for c in result.commands)):
+            result.needs_confirmation = True
+        return result
+
+    def _parse(self, text: str, context=None, macro_manager=None) -> ParseResult:
         if not text:
             return ParseResult()
 
         # v1.4 — NLP preprocessing: clean filler words
         original = text.lower().strip()
+
+        # The user's own macros win over built-in commands. Checked before the
+        # clean-up below, which could change the words of the trigger.
+        trigger = original.strip(" .,!?")
+        if macro_manager and macro_manager.has(trigger):
+            return ParseResult(matched_key=f"macro: {trigger}", is_macro=True,
+                               macro_action="play", macro_name=trigger,
+                               macro_steps=macro_manager.get(trigger))
 
         # IMPORTANT: Check typing BEFORE NLP cleaning to preserve user's text
         # "type the quick brown fox" must keep "the" — NLP would strip it
@@ -549,6 +597,11 @@ class Parser:
         _vol_result = self._match_volume(text)
         if _vol_result:
             return _vol_result
+
+        # 1.6. Screenshots — handled natively
+        result = self._match_screenshot(text)
+        if result.matched:
+            return result
 
         # 2. Exact match — static
         if text in self.static:
@@ -672,11 +725,6 @@ class Parser:
         if result.matched:
             return result
 
-        # 11. Smart screenshot (v1.3)
-        result = self._match_screenshot(text)
-        if result.matched:
-            return result
-
         # 12. File search (v1.3)
         result = self._match_file_search(text)
         if result.matched:
@@ -706,7 +754,7 @@ class Parser:
         all_flat = {**self.static, **self.developer, **self.system}
         input_category = _safety.detect_category(text)
         for key in sorted(all_flat, key=len, reverse=True):
-            if key in text:
+            if f" {key} " in f" {text} ":
                 # Safety Gate: if the matched key is dangerous, verify input actually intended it
                 verdict = _safety.evaluate(text, key, 0.85, "substring")
                 if not verdict.allowed:
@@ -781,12 +829,6 @@ class Parser:
         result = self._match_intent(text, context)
         if result.matched:
             return result
-
-        # 20. Macro trigger fallback
-        if macro_manager and macro_manager.has(text):
-            steps = macro_manager.get(text)
-            return ParseResult(matched_key=f"macro: {text}", is_macro=True,
-                               macro_action="play", macro_name=text, macro_steps=steps)
 
         log.info("No match for: '%s'", text)
         return ParseResult()
@@ -1546,7 +1588,7 @@ class Parser:
             steps = self.chains[text].get("steps", [])
             return ParseResult(matched_key=text, commands=steps, is_chain=True)
         for key in sorted(self.chains, key=len, reverse=True):
-            if key in text:
+            if f" {key} " in f" {text} ":
                 steps = self.chains[key].get("steps", [])
                 return ParseResult(matched_key=key, commands=steps, is_chain=True)
         return ParseResult()
@@ -1588,12 +1630,16 @@ class Parser:
         m = re.match(r"(\d{1,2}):(\d{2})\s*(am|pm)", time_str)
         if m:
             h, mi, p = int(m.group(1)), int(m.group(2)), m.group(3)
+            if not 1 <= h <= 12:
+                return None
             if p == "pm" and h != 12: h += 12
             elif p == "am" and h == 12: h = 0
             return f"{h:02d}:{mi:02d}"
         m = re.match(r"(\d{1,2})\s*(am|pm)", time_str)
         if m:
             h, p = int(m.group(1)), m.group(2)
+            if not 1 <= h <= 12:
+                return None
             if p == "pm" and h != 12: h += 12
             elif p == "am" and h == 12: h = 0
             return f"{h:02d}:00"
@@ -1620,7 +1666,14 @@ class Parser:
                                monitor_action="check", monitor_process=p)
         return ParseResult()
 
+    _SCREENSHOT_PHRASES = frozenset({
+        "screenshot", "take screenshot", "take a screenshot", "capture screen",
+        "screen capture", "snap screen",
+    })
+
     def _match_screenshot(self, text: str) -> ParseResult:
+        if text in self._SCREENSHOT_PHRASES:
+            return ParseResult(matched_key=text, is_screenshot=True)
         for pat in [r"^(?:take\s+)?screenshot\s+as\s+(.+)$",
                     r"^save\s+screenshot\s+as\s+(.+)$",
                     r"^capture\s+screen\s+as\s+(.+)$"]:

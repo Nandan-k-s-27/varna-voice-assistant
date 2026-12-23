@@ -1,6 +1,6 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/VARNA-v2.3-e94560?style=for-the-badge&logo=windows&logoColor=white" alt="VARNA v2.3"/>
-  <img src="https://img.shields.io/badge/Python-3.8+-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.8+"/>
+  <img src="https://img.shields.io/badge/VARNA-v2.5.0-e94560?style=for-the-badge&logo=windows&logoColor=white" alt="VARNA v2.5.0"/>
+  <img src="https://img.shields.io/badge/Python-3.10+-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows"/>
   <img src="https://img.shields.io/badge/Offline-100%25-28a745?style=for-the-badge" alt="Offline"/>
   <img src="https://img.shields.io/github/license/Nandan-k-s-27/varna-voice-assistant?style=for-the-badge" alt="License"/>
@@ -10,7 +10,7 @@
 
 <p align="center">
   <b>A secure, fully offline Windows desktop voice assistant powered by OpenAI Whisper STT and intelligent NLP.</b><br/>
-  Control your PC with natural speech — open apps, manage windows, type text, search the web, automate workflows, and more. No internet required.
+  Control your PC with natural speech — open apps, manage windows, type text, search the web, automate workflows, and more. Speech recognition needs no internet.
 </p>
 
 ---
@@ -46,15 +46,13 @@ It uses **OpenAI Whisper** for accurate speech-to-text, a **layered NLP pipeline
 🧹 NLP Pipeline
     ├── Text Normalization (filler removal, accent correction)
     ├── Exact Match (static command lookup)
-    ├── Fuzzy Match (handles speech errors — "crome" → "chrome")
-    ├── Phonetic Match (pronunciation variants)
-    └── Semantic Match (ML-based meaning understanding)
+    └── Fuzzy Match (handles speech errors — "crome" → "chrome")
     │
     ▼
 🧠 Parser (maps to whitelisted commands)
     │
     ▼
-🛡️ Safety Layer (4-gate validation + sandboxing)
+🛡️ Safety Layer (4-gate validation + spoken confirmation)
     │
     ▼
 ⚡ Executor
@@ -64,7 +62,7 @@ It uses **OpenAI Whisper** for accurate speech-to-text, a **layered NLP pipeline
     └── 💻 PowerShell (safe, whitelisted system commands)
     │
     ▼
-🔊 Text-to-Speech Response (pyttsx3 — offline)
+🔊 Text-to-Speech Response (Windows SAPI — offline)
     │
     ▼
 🖥️ System Tray UI (status overlay)
@@ -96,12 +94,9 @@ It uses **OpenAI Whisper** for accurate speech-to-text, a **layered NLP pipeline
 
 ### Intelligence
 - **Offline STT** — Whisper (accuracy) or Vosk (speed), no internet required
-- **4-Layer NLP** — Exact → Fuzzy → Phonetic → Semantic matching
+- **Layered NLP** — Exact → pattern → fuzzy matching
 - **Accent Support** — Optimized for Indian English accents
 - **Fuzzy Matching** — Handles speech errors (`"watsapp"` → WhatsApp, `"crome"` → Chrome)
-- **Weighted Scoring** — Composite confidence scoring across all matching layers
-- **Grammar Templates** — 40+ pre-compiled patterns for common command structures
-- **Context State Machine** — Modes: BROWSING, CODING, CHATTING, SYSTEM, FILE_MANAGER
 
 ### System & Security
 - **System Info** — `"what time is it"`, `"battery status"`, `"system info"`
@@ -109,17 +104,14 @@ It uses **OpenAI Whisper** for accurate speech-to-text, a **layered NLP pipeline
 - **Process Monitor** — `"monitor chrome memory usage"` with background alerts
 - **Task Scheduler** — `"schedule shutdown at 10 PM"`
 - **4-Gate Safety** — Risk assessment, phonetic safeguards, confirmation prompts
-- **Command Sandboxing** — Blocks script execution, remote commands, registry edits
+- **Always Confirmed** — Shutdown, restart, sleep, emptying the recycle bin and similar commands ask first
 - **Whitelist-Only** — Only pre-approved commands can execute
 
-### Performance & Adaptability
-- **Hybrid STT** — Auto-switches models based on confidence scores
-- **Intent Pre-Classification** — 30+ patterns for instant categorization (30-50% faster)
-- **Threaded Execution** — Non-blocking command execution with priority queue
-- **Interruptible TTS** — Stop speech instantly when you start talking
-- **Startup Prewarmer** — Pre-loads models for instant first-command response
-- **Command Learning** — Learns pronunciation corrections and app preferences
-- **Usage Analytics** — Offline tracking of command patterns for optimization
+### Reliability
+- **Single instance** — a second VARNA refuses to start, so a command never runs twice
+- **Noise filtering** — unclear audio and phrases Whisper invents from silence are ignored
+- **Microphone recovery** — reconnects after the microphone was unplugged
+- **CPU-aware** — switches to the `tiny` model under load, if it is installed
 
 ---
 
@@ -128,30 +120,38 @@ It uses **OpenAI Whisper** for accurate speech-to-text, a **layered NLP pipeline
 | Requirement | Details |
 |-------------|---------|
 | **OS** | Windows 10 / 11 |
-| **Python** | 3.8 or higher |
+| **Python** | 3.10 – 3.12 (only to run from source) |
 | **Hardware** | Microphone (built-in or external) |
 | **RAM** | 4 GB minimum (8 GB recommended) |
-| **Storage** | ~500 MB (including Whisper model) |
-| **Internet** | NOT required (offline-first design) |
+| **Storage** | ~1 GB (including Whisper model) |
+| **Internet** | Not for the installer version. From source, once, to download the model |
 
 ---
 
 ## Installation
 
-### 1. Clone the Repository
+### Windows installer (recommended)
+
+Download the installer or the portable ZIP from the [latest release](https://github.com/Nandan-k-s-27/varna-voice-assistant/releases/latest). The speech model is included, so it works offline right away.
+
+The files are not code-signed, so Windows SmartScreen may show a warning. You can compare the download with `SHA256SUMS.txt` in the release.
+
+### From source
+
+#### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/Nandan-k-s-27/varna-voice-assistant.git
 cd varna-voice-assistant
 ```
 
-### 2. Install Dependencies
+#### 2. Install Dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. First Run (One-Time Model Download)
+#### 3. First Run (One-Time Model Download)
 
 On first run, VARNA downloads the Whisper model (~150 MB). This is a one-time download:
 
@@ -159,13 +159,14 @@ On first run, VARNA downloads the Whisper model (~150 MB). This is a one-time do
 python main.py
 ```
 
-### Optional: Use Vosk Instead
+#### Optional: Use Vosk Instead
 
 For faster startup with smaller models:
 
-1. Download a Vosk model from [alphacephei.com/vosk/models](https://alphacephei.com/vosk/models)
-2. Extract to `models/vosk-model-small-en-us/`
-3. Update `config.json`: `"engine": "vosk"`
+1. `pip install vosk`
+2. Download a Vosk model from [alphacephei.com/vosk/models](https://alphacephei.com/vosk/models)
+3. Extract to `models/vosk-model-small-en-us/`
+4. Update `config.json`: `"engine": "vosk"`
 
 ---
 
@@ -182,7 +183,7 @@ Speak commands naturally — VARNA understands flexible language.
 | Category | Command | What it does |
 |----------|---------|-------------|
 | **App Control** | `"open chrome"` | Smart open — restores if minimized, focuses if running, launches if not |
-| **App Control** | `"close spotify"` | Finds running process and terminates it |
+| **App Control** | `"close spotify"` | Asks the app to close, so it can offer to save your work |
 | **Window** | `"switch to vscode"` | Brings VS Code to front |
 | **Window** | `"minimize edge"` | Minimizes Microsoft Edge |
 | **Tab** | `"new tab"` / `"close tab"` | Opens/closes browser tab |
@@ -210,11 +211,14 @@ Speak commands naturally — VARNA understands flexible language.
 
 ## Configuration
 
-All settings are in `config.json`:
+Defaults are in `config.json`. For the installed version, create `%LOCALAPPDATA%\VARNA\config.json` with just the settings you want to change. Logs, macros and the app index are in the same folder.
+
+Set `"allow_cloud_fallback": true` under `"stt"` only if you want Google to transcribe your audio when the offline engine cannot start. It is off by default.
+
 
 ```json
 {
-    "version": "2.3",
+    "version": "2.5.0",
     "stt": {
         "engine": "whisper",
         "whisper_model": "base",
@@ -223,8 +227,7 @@ All settings are in `config.json`:
     "nlp": {
         "fuzzy_threshold": 0.65,
         "semantic_threshold": 0.65,
-        "phonetic_enabled": true,
-        "use_grammar_patterns": true
+        "phonetic_enabled": true
     },
     "tts": {
         "rate": 190,
@@ -232,8 +235,7 @@ All settings are in `config.json`:
     },
     "performance": {
         "mode": "balanced",
-        "auto_switch": true,
-        "prewarm_on_startup": false
+        "auto_switch": true
     }
 }
 ```
@@ -265,7 +267,7 @@ varna-voice-assistant/
 ├── listener.py              # Microphone capture + STT transcription
 ├── parser.py                # 21-step command matching pipeline
 ├── executor.py              # Safe PowerShell command execution
-├── speaker.py               # Text-to-speech (pyttsx3) with async queue
+├── speaker.py               # Text-to-speech (Windows SAPI) on its own thread
 ├── context.py               # Session state machine + command history
 ├── monitor.py               # Background process memory monitoring
 ├── macros.py                # User-defined macro manager
@@ -273,16 +275,15 @@ varna-voice-assistant/
 ├── window_manager.py        # Smart window control (pygetwindow)
 ├── app_manager.py           # Universal app scanner & launcher
 ├── stt_engine.py            # Multi-engine offline STT (Whisper/Vosk)
+├── transcript.py            # Transcript clean-up
+├── single_instance.py       # Prevents a second running copy
+├── self_test.py             # VARNA.exe --self-test
+├── version.py               # Version number
 ├── command_safety.py        # 4-gate safety architecture
-├── command_sandbox.py       # Security sandboxing layer
-├── confidence_response.py   # Tiered response based on confidence
-├── smart_recovery.py        # Self-healing failure recovery
-├── system_optimizer.py      # System optimization commands
-├── threaded_executor.py     # Non-blocking execution layer
-├── prewarmer.py             # Startup resource preloader
-├── usage_analytics.py       # Offline usage tracking
 ├── debug_varna.py           # Standalone diagnostic tool
-├── test_safety.py           # Safety architecture test suite
+├── test_safety.py           # Safety architecture checks
+├── tests/                   # Test suite (pytest)
+├── build.py, varna.spec, installer.iss  # Packaging
 ├── config.json              # Centralized configuration
 ├── commands.json            # Whitelisted command definitions
 ├── requirements.txt         # Python dependencies
@@ -297,9 +298,26 @@ varna-voice-assistant/
 │   └── user_adaptation.py   # User preference learning
 └── utils/                   # Utility modules
     ├── __init__.py
+    ├── config.py            # Configuration loading
     ├── logger.py            # Centralized logging
+    ├── paths.py             # File locations
     └── timing.py            # Performance timing utilities
 ```
+
+`command_sandbox.py`, `confidence_response.py`, `smart_recovery.py`, `system_optimizer.py`, `threaded_executor.py`, `prewarmer.py`, `usage_analytics.py` and the semantic, grammar, scoring, intent-router and adaptation modules in `nlp/` are experiments that the app does not use yet.
+
+---
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest                 # tests, no microphone needed
+python build.py                  # dist/VARNA/VARNA.exe
+python build.py --installer      # installer and ZIP, needs Inno Setup 6
+```
+
+To release: update `version.py`, `config.json` and `CHANGELOG.md`, then push a tag such as `v2.5.0`. GitHub Actions tests, builds and publishes it.
 
 ---
 
@@ -314,16 +332,16 @@ python debug_varna.py
 This checks:
 - Microphone hardware detection
 - All dependency installations
-- Audio capture test
-- STT engine availability
+- Offline speech model
+- App index and window tracking
 
 ### Common Issues
 
 | Problem | Solution |
 |---------|----------|
 | No microphone detected | Check audio settings, install `PyAudio` |
-| Slow first command | Enable `prewarm_on_startup` in `config.json` |
-| Poor recognition | Switch to `"whisper_model": "small"` for better accuracy |
+| "VARNA is already running" | Look for the sunflower at the bottom right or in the system tray |
+| Poor recognition | Set `"mode": "accuracy"` in the performance config (downloads ~500 MB once) |
 | High CPU usage | Set `"mode": "ultra_fast"` in performance config |
 | Import errors | Run `pip install -r requirements.txt` again |
 
@@ -333,6 +351,7 @@ This checks:
 
 | Version | Highlights |
 |---------|-----------|
+| **v2.5.0** | Fixes commands running twice, confirmation for every risky command, offline speech model included. See [CHANGELOG](CHANGELOG.md) |
 | **v2.3** | Code cleanup, version unification, bug fixes, documentation overhaul |
 | **v2.2** | Adaptive Intelligence — hybrid STT, command learning, intent routing, threaded execution, smart recovery, sandboxing, interruptible TTS, analytics |
 | **v2.1** | Intelligent Scoring — weighted scoring engine, STT performance modes, startup prewarmer, grammar patterns, context state machine, rapidfuzz |
@@ -372,6 +391,6 @@ This project is licensed under the **MIT License** — see the [LICENSE](LICENSE
 ---
 
 <p align="center">
-  <b>🌻 VARNA v2.3</b> — Your voice, your control, your privacy.<br/>
+  <b>🌻 VARNA v2.5.0</b> — Your voice, your control, your privacy.<br/>
   <i>No cloud. No subscriptions. No data collection. Just you and your PC.</i>
 </p>

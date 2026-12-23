@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Offline Speech-to-Text Engine
+VARNA - Offline Speech-to-Text Engine
 Provides fully offline STT using either Whisper or Vosk.
 
 Supported engines:
@@ -27,6 +27,7 @@ Usage:
 
 import json
 import os
+import sys
 import io
 import wave
 import tempfile
@@ -35,12 +36,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
+from utils.config import load_config as _load_config
 from utils.logger import get_logger
+from utils.paths import is_frozen, resource_path, user_data_path
 
 log = get_logger(__name__)
 
-# Load config
-_CONFIG_PATH = Path(__file__).parent / "config.json"
+_REPO_PREFIX = "models--Systran--faster-whisper-"
 
 
 class PerformanceMode(Enum):
@@ -67,14 +69,25 @@ class TranscriptionResult:
     was_fallback: bool = False
 
 
-def _load_config() -> dict:
-    """Load configuration from config.json."""
-    try:
-        with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        log.warning("config.json not found, using defaults")
-        return {}
+def _model_roots() -> list[Path]:
+    """Folders that may hold Whisper models, in order of preference."""
+    roots = [resource_path("models", "whisper"), user_data_path("models", "whisper")]
+    if is_frozen():
+        # VARNA 2.3 downloaded models next to the executable.
+        roots.append(Path(sys.executable).parent / "models" / "whisper")
+    return list(dict.fromkeys(roots))
+
+
+def find_local_model(name: str) -> Path | None:
+    """Return the folder of an already downloaded model, or None."""
+    for root in _model_roots():
+        plain = root / name
+        snapshots = root / f"{_REPO_PREFIX}{name}" / "snapshots"
+        candidates = [plain] + (sorted(snapshots.iterdir()) if snapshots.is_dir() else [])
+        for folder in candidates:
+            if (folder / "model.bin").is_file() and (folder / "config.json").is_file():
+                return folder
+    return None
 
 
 def _get_cpu_usage() -> float:
@@ -135,7 +148,9 @@ class WhisperEngine(STTEngine):
         model_name: str = "base",
         compute_type: str = "int8",
         performance_mode: PerformanceMode | str | None = None,
-        auto_switch: bool = False
+        auto_switch: bool = False,
+        min_confidence: float = 0.45,
+        language: str = "en",
     ):
         """
         Initialize the Whisper engine.
@@ -158,6 +173,8 @@ class WhisperEngine(STTEngine):
 
         self.compute_type = compute_type
         self.auto_switch = auto_switch
+        self.min_confidence = min_confidence
+        self.language = language
         self.model = None
         self._models_cache: dict[str, object] = {}  # Cache loaded models
         self._initialized = False
@@ -178,34 +195,25 @@ class WhisperEngine(STTEngine):
             return
 
         try:
+
             from faster_whisper import WhisperModel
 
-            log.info("Loading Whisper model '%s' (compute_type=%s)...",
-                     target_model, self.compute_type)
-
-            # Use CPU with int8 quantization for best compatibility
-            # Determine model root: use exe's directory when frozen (installed),
-            # otherwise use LOCALAPPDATA\VARNA so downloads never go to protected dirs.
-            import sys as _sys
-            if getattr(_sys, 'frozen', False):
-                _base = Path(_sys.executable).parent
-                _model_root = _base / "models" / "whisper"
-                # If install dir is not writable (e.g. elevated Program Files),
-                # redirect downloads to user app-data instead.
-                if not os.access(str(_base), os.W_OK):
-                    _model_root = (
-                        Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-                        / "VARNA" / "models" / "whisper"
-                    )
+            # Prefer a local copy: loading by name contacts the internet each time.
+            local = find_local_model(target_model)
+            if local is None:
+                log.info("Downloading Whisper model '%s' (needed once)...", target_model)
+                download_root = user_data_path("models", "whisper")
+                download_root.mkdir(parents=True, exist_ok=True)
+                source, extra = target_model, {"download_root": str(download_root)}
             else:
-                _model_root = Path(__file__).parent / "models" / "whisper"
-            _model_root.mkdir(parents=True, exist_ok=True)
+                log.info("Loading Whisper model '%s' from %s", target_model, local)
+                source, extra = str(local), {}
 
             model = WhisperModel(
-                target_model,
+                source,
                 device="cpu",
                 compute_type=self.compute_type,
-                download_root=str(_model_root)
+                **extra,
             )
 
             # Cache the model
@@ -220,17 +228,20 @@ class WhisperEngine(STTEngine):
             self._initialized = False
         except Exception as e:
             log.error("Failed to load Whisper model: %s", e)
-            self._initialized = False
+            # A failed switch must not disable the model that already works.
+            self._initialized = self.model is not None
 
     def _check_auto_switch(self) -> None:
         """Check CPU usage and switch models if needed."""
+        # Never start a download in the middle of a command.
         if not self.auto_switch:
             return
         
         cpu_usage = _get_cpu_usage()
         
         with self._lock:
-            if cpu_usage > 70.0 and self._current_model_name != "tiny":
+            if (cpu_usage > 70.0 and self._current_model_name != "tiny"
+                    and find_local_model("tiny") is not None):
                 log.info("CPU usage %.1f%% > 70%%, switching to tiny model", cpu_usage)
                 self._load_model("tiny")
             elif cpu_usage < 50.0 and self._current_model_name == "tiny":
@@ -243,7 +254,13 @@ class WhisperEngine(STTEngine):
     def transcribe(self, audio_data) -> str | None:
         """Transcribe audio using Whisper."""
         result = self.transcribe_with_confidence(audio_data)
-        return result.text if result else None
+        if result is None:
+            return None
+        if result.confidence < self.min_confidence:
+            log.info("Ignored low-confidence speech (%.2f < %.2f): '%s'",
+                     result.confidence, self.min_confidence, result.text)
+            return None
+        return result.text
     
     def transcribe_with_confidence(
         self, 
@@ -275,7 +292,7 @@ class WhisperEngine(STTEngine):
             if wav_bytes is None:
                 return None
 
-            # Write to temp file (faster-whisper needs file path)
+            # The recording only lives in a temp file while it is transcribed.
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp.write(wav_bytes)
                 tmp_path = tmp.name
@@ -290,7 +307,8 @@ class WhisperEngine(STTEngine):
                 # Check confidence and try fallback if needed
                 if (enable_fallback and 
                     result.confidence < confidence_threshold and
-                    self._current_model_name == "tiny"):
+                    self._current_model_name == "tiny" and
+                    find_local_model("base") is not None):
                     
                     log.info("Low confidence (%.2f < %.2f), trying fallback model",
                             result.confidence, confidence_threshold)
@@ -315,7 +333,7 @@ class WhisperEngine(STTEngine):
                 # Clean up temp file
                 try:
                     os.unlink(tmp_path)
-                except:
+                except OSError:
                     pass
 
         except Exception as e:
@@ -327,7 +345,7 @@ class WhisperEngine(STTEngine):
         try:
             segments, info = self.model.transcribe(
                 file_path,
-                language="en",
+                language=self.language,
                 beam_size=5,
                 best_of=3,
                 temperature=0.0,
@@ -345,6 +363,9 @@ class WhisperEngine(STTEngine):
             segment_count = 0
             
             for segment in segments:
+                # Whisper itself thinks this stretch is not speech.
+                if segment.no_speech_prob > 0.6 and segment.avg_logprob < -0.7:
+                    continue
                 text_parts.append(segment.text.strip())
                 # avg_logprob is negative, closer to 0 is better
                 total_logprob += segment.avg_logprob
@@ -447,7 +468,9 @@ class VoskEngine(STTEngine):
             # Suppress Vosk's verbose logging
             SetLogLevel(-1)
 
-            model_path = Path(__file__).parent / self.model_path
+            model_path = user_data_path(self.model_path)
+            if not model_path.exists():
+                model_path = resource_path(self.model_path)
 
             if not model_path.exists():
                 log.error("Vosk model not found at: %s", model_path)
@@ -477,10 +500,7 @@ class VoskEngine(STTEngine):
             from vosk import KaldiRecognizer
 
             # Get raw audio data
-            if hasattr(audio_data, 'frame_data'):
-                raw_data = audio_data.frame_data
-                sample_rate = getattr(audio_data, 'sample_rate', 16000)
-            elif hasattr(audio_data, 'get_raw_data'):
+            if hasattr(audio_data, 'get_raw_data'):
                 raw_data = audio_data.get_raw_data(
                     convert_rate=16000, convert_width=2
                 )
@@ -634,11 +654,17 @@ def create_stt_engine(engine_type: str = None) -> STTEngine:
             log.warning("Invalid performance mode '%s', using balanced", perf_mode_str)
             perf_mode = PerformanceMode.BALANCED
         
+        # "balanced" follows whisper_model; the other modes pick their own model.
+        if perf_mode is PerformanceMode.BALANCED:
+            perf_mode = None
+
         return WhisperEngine(
             model_name=stt_config.get("whisper_model", "base"),
             compute_type=stt_config.get("compute_type", "int8"),
             performance_mode=perf_mode,
-            auto_switch=auto_switch
+            auto_switch=auto_switch,
+            min_confidence=stt_config.get("confidence_threshold", 0.45),
+            language=stt_config.get("language", "en"),
         )
     elif engine_type == "vosk":
         stt_config = config.get("stt", {})

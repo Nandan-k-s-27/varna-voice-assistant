@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Custom Macro Manager
+VARNA - Custom Macro Manager
 Allows users to define, save, and replay personal command sequences.
 
 Usage (voice):
@@ -13,17 +13,21 @@ Storage:  macros.json  (created automatically)
 
 import json
 from pathlib import Path
+
 from utils.logger import get_logger
+from utils.paths import migrate_legacy_file, user_data_path
 
 log = get_logger(__name__)
 
-_MACROS_FILE = Path(__file__).resolve().parent / "macros.json"
+_MACROS_FILE = user_data_path("macros.json")
 
 
 class MacroManager:
     """Manages user-defined command macros (persisted to JSON)."""
 
     def __init__(self, macros_path: Path = _MACROS_FILE):
+        if macros_path == _MACROS_FILE:
+            migrate_legacy_file("macros.json")
         self._path = macros_path
         self._macros: dict[str, dict] = {}
         self._load()

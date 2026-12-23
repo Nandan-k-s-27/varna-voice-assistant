@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Enhanced Fuzzy Matcher
+VARNA - Enhanced Fuzzy Matcher
 Advanced fuzzy string matching with phonetic support.
 
 Features:

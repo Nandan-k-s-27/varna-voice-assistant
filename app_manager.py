@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Universal App Manager
+VARNA - Universal App Manager
 Scans, indexes, fuzzy-matches, launches, and closes ANY installed application.
 
 Scan sources:
@@ -19,10 +19,12 @@ import json
 import os
 import re
 import subprocess
-import time
+import threading
 from difflib import get_close_matches
 from pathlib import Path
+
 from utils.logger import get_logger
+from utils.paths import user_data_path
 
 log = get_logger(__name__)
 
@@ -33,7 +35,7 @@ except ImportError:
     _HAS_PSUTIL = False
     log.warning("psutil not installed — dynamic app close disabled.")
 
-_APPS_CACHE = Path(__file__).resolve().parent / "apps.json"
+_APPS_CACHE = user_data_path("apps.json")
 
 # Setting to enable/disable dynamic app discovery
 ALLOW_DYNAMIC_APPS = True
@@ -77,6 +79,49 @@ _NAME_OVERRIDES = {
 }
 
 
+# Process names that differ from the launch name
+_PROCESS_NAMES = {
+    "calc": ("calculatorapp", "calculator"),
+    "code": ("code",),
+    "whatsapp": ("whatsapp", "whatsapp.root"),
+    "teams": ("teams", "ms-teams"),
+    "terminal": ("windowsterminal",),
+    "windows terminal": ("windowsterminal",),
+    "settings": ("systemsettings",),
+}
+
+# Never close these, whatever was heard
+_PROTECTED_PROCESSES = frozenset({
+    "system", "system idle process", "registry", "smss", "csrss", "wininit",
+    "winlogon", "services", "lsass", "svchost", "dwm", "fontdrvhost",
+    "sihost", "ctfmon", "audiodg", "explorer", "applicationframehost",
+    "runtimebroker", "conhost", "varna",
+})
+
+
+def _close_windows_of(pids: set[int]) -> set[int]:
+    """Politely ask the visible windows of these processes to close."""
+    import win32con
+    import win32gui
+    import win32process
+
+    asked: set[int] = set()
+
+    def visit(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd):
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid in pids:
+                try:
+                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                    asked.add(pid)
+                except Exception as exc:  # e.g. the app runs as administrator
+                    log.debug("Could not close window of PID %d: %s", pid, exc)
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return asked
+
+
 class AppManager:
     """Scans, indexes, and manages installed Windows applications."""
 
@@ -84,9 +129,12 @@ class AppManager:
         self.apps: dict[str, dict] = {}  # name → {path, type, exe_name}
         self._load_cache()
 
+        self._scan_lock = threading.Lock()
+
         if auto_scan and not self.apps:
-            log.info("No app cache found — running initial scan.")
-            self.scan()
+            # Takes a while on a full disk, so don't hold up startup.
+            log.info("No app cache found, scanning in the background.")
+            threading.Thread(target=self.scan, daemon=True, name="AppScan").start()
 
     # ------------------------------------------------------------------ #
     # Scanning
@@ -99,6 +147,10 @@ class AppManager:
         Returns:
             Number of apps found.
         """
+        with self._scan_lock:
+            return self._scan()
+
+    def _scan(self) -> int:
         log.info("Scanning installed applications …")
         apps: dict[str, dict] = {}
 
@@ -134,61 +186,44 @@ class AppManager:
         return len(apps)
 
     def _scan_shortcuts(self, directory: Path, apps: dict) -> None:
-        """Scan Start Menu .lnk files to resolve app names and paths in bulk."""
+        """
+        Index Start Menu shortcuts. They have the names people actually say.
+
+        Runs on its own thread, because shutting COM down on a thread that
+        still uses it elsewhere crashes the process.
+        """
+        worker = threading.Thread(target=self._read_shortcuts, args=(directory, apps), daemon=True)
+        worker.start()
+        worker.join()
+
+    @staticmethod
+    def _read_shortcuts(directory: Path, apps: dict) -> None:
+        import pythoncom
+        import win32com.client
+
+        skip = ("uninstall", "uninst", "readme", "help", "manual", "license")
+        pythoncom.CoInitialize()
+        shell = None
         try:
-            links = list(directory.rglob("*.lnk"))
-            if not links:
-                return
-
-            log.debug("Resolving %d shortcuts in %s ...", len(links), directory)
-            
-            # Prepare a single PowerShell script to resolve all paths at once
-            # This is MUCH faster than calling powershell in a loop
-            ps_script = (
-                "$shell = New-Object -ComObject WScript.Shell; "
-                "foreach ($lnk in $args) { "
-                "  try { "
-                "    $target = $shell.CreateShortcut($lnk).TargetPath; "
-                "    if ($target -and $target.ToLower().EndsWith('.exe')) { "
-                "       Write-Output \"$lnk|$target\" "
-                "    } "
-                "  } catch {} "
-                "}"
-            )
-
-            # Pass all link paths as arguments to PowerShell
-            # Windows command line limit is around 8191 chars, so we may need to batch if there are thousands
-            # But usually Start Menu has < 500 links.
-            link_paths = [str(lnk) for lnk in links]
-            
-            # Batch in 50s just to be safe with command length
-            for i in range(0, len(link_paths), 50):
-                batch = link_paths[i:i+50]
-                result = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_script, "--"] + batch,
-                    capture_output=True, text=True, timeout=30,
-                )
-                
-                if result.stdout:
-                    for line in result.stdout.strip().split("\n"):
-                        if "|" in line:
-                            lnk_path, target = line.split("|", 1)
-                            lnk_path = Path(lnk_path)
-                            name = lnk_path.stem.lower().strip()
-                            
-                            if any(skip in name for skip in ["uninstall", "uninst", "readme", "help", "manual", "license"]):
-                                continue
-                                
-                            if os.path.isfile(target):
-                                exe_name = Path(target).stem.lower()
-                                if Path(target).name.lower() not in _IGNORE_EXES:
-                                    apps[name] = {
-                                        "path": target,
-                                        "type": "exe",
-                                        "exe_name": exe_name,
-                                    }
+            shell = win32com.client.Dispatch("WScript.Shell")
+            for link in directory.rglob("*.lnk"):
+                name = link.stem.lower().strip()
+                if any(word in name for word in skip):
+                    continue
+                try:
+                    target = Path(shell.CreateShortcut(str(link)).TargetPath)
+                except Exception as exc:
+                    log.debug("Unreadable shortcut %s: %s", link, exc)
+                    continue
+                if (target.suffix.lower() == ".exe" and target.name.lower() not in _IGNORE_EXES
+                        and target.is_file()):
+                    apps[name] = {"path": str(target), "type": "exe",
+                                  "exe_name": target.stem.lower()}
         except Exception as exc:
-            log.debug("Shortcut scan error in %s: %s", directory, exc)
+            log.warning("Shortcut scan failed in %s: %s", directory, exc)
+        finally:
+            shell = None
+            pythoncom.CoUninitialize()
 
     def _scan_directory(self, directory: Path, apps: dict, max_depth: int = 3) -> None:
         """Recursively scan a directory for .exe files (limited depth)."""
@@ -227,7 +262,8 @@ class AppManager:
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
                  "Get-StartApps | Select-Object Name, AppId | ConvertTo-Json"],
-                capture_output=True, text=True, timeout=15,
+                capture_output=True, text=True, errors="replace", timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
             if result.returncode == 0 and result.stdout.strip():
                 data = json.loads(result.stdout)
@@ -359,84 +395,81 @@ class AppManager:
         path = info["path"]
         app_type = info.get("type", "exe")
 
+        # Launch exactly once. Retrying after an unclear error opens apps twice.
         try:
             if app_type == "uwp":
-                # Launch UWP app
-                subprocess.Popen(
-                    ["powershell", "-NoProfile", "-Command",
-                     f"explorer shell:AppsFolder\\{path}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                log.info("Launched UWP app: '%s' → %s", matched, path)
-                return "launched", f"Opened {matched}"
+                os.startfile(f"shell:AppsFolder\\{path}")
             else:
-                # Launch .exe
-                subprocess.Popen(
-                    [path],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                log.info("Launched exe: '%s' → %s", matched, path)
-                return "launched", f"Opened {matched}"
-
-        except Exception as exc:
+                os.startfile(path, cwd=str(Path(path).parent))
+        except OSError as exc:
             log.error("Launch failed for '%s': %s", matched, exc)
-            # Fallback: try Start-Process
-            try:
-                subprocess.Popen(
-                    ["powershell", "-NoProfile", "-Command",
-                     f"Start-Process '{path}'"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                return "launched", f"Opened {matched}"
-            except Exception:
-                return "error", f"Could not open {matched}: {exc}"
+            return "error", f"Could not open {matched}."
+        log.info("Launched '%s' -> %s", matched, path)
+        return "launched", f"Opened {matched}"
 
     # ------------------------------------------------------------------ #
     # Close
     # ------------------------------------------------------------------ #
 
-    def close(self, name: str) -> str:
+    def _process_names_for(self, name: str) -> set[str]:
         """
-        Close a running application by name using psutil.
+        Exact process names (without .exe) for a spoken app name.
 
-        Returns:
-            Message describing the result.
+        No fuzzy or partial matching: a misheard word must not close an
+        unrelated program.
+        """
+        query = name.lower().strip().removesuffix(".exe")
+        launch_name = _NAME_OVERRIDES.get(query, query)
+        names = {query, query.replace(" ", ""), launch_name}
+        for key in (query, launch_name):
+            names.update(_PROCESS_NAMES.get(key, ()))
+        info = self.apps.get(query)
+        if info and info.get("type") == "exe":
+            names.add(info["exe_name"].lower())
+        return {n for n in names if n and n not in _PROTECTED_PROCESSES}
+
+    def close(self, name: str, process: str | None = None) -> str:
+        """
+        Close a running application.
+
+        Args:
+            name: What the user called it.
+            process: Its process name, if already known.
+
+        Apps with a window are asked to close, so they can offer to save
+        unsaved work. Only windowless ones are ended directly.
         """
         if not _HAS_PSUTIL:
-            return "Cannot close apps dynamically — psutil not installed."
+            return "Cannot close apps, psutil is not installed."
 
-        query = name.lower().strip()
+        wanted = self._process_names_for(name)
+        if process and process not in _PROTECTED_PROCESSES:
+            wanted.add(process)
+        own_pid = os.getpid()
+        running: dict[int, "psutil.Process"] = {}
+        for proc in psutil.process_iter(["name"]):
+            stem = (proc.info["name"] or "").lower().removesuffix(".exe")
+            if stem in wanted and proc.pid != own_pid:
+                running[proc.pid] = proc
+        if not running:
+            return f"{name} is not running."
 
-        # Check overrides
-        if query in _NAME_OVERRIDES:
-            query = _NAME_OVERRIDES[query]
+        asked = _close_windows_of(set(running))
+        if asked:
+            log.info("Asked '%s' to close (PIDs %s)", name, sorted(asked))
+            return f"Closing {name}."
 
-        # Also check our index for the exe_name
-        matched, info, _ = self.find(name)
-        exe_name = info.get("exe_name", query) if info else query
-
-        killed = 0
-        tried_names = set()
-
-        # Try to find processes matching the app name
-        for search_name in [query, exe_name]:
-            if search_name in tried_names:
-                continue
-            tried_names.add(search_name)
-
-            for proc in psutil.process_iter(["pid", "name"]):
-                try:
-                    proc_name = proc.info["name"].lower()
-                    if search_name in proc_name or proc_name.startswith(search_name):
-                        proc.terminate()
-                        killed += 1
-                        log.info("Terminated process: %s (PID %d)", proc.info["name"], proc.info["pid"])
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-
-        if killed > 0:
-            return f"Closed {name} ({killed} process{'es' if killed > 1 else ''} terminated)."
-        return f"{name} is not running."
+        ended = 0
+        for proc in running.values():
+            try:
+                proc.terminate()
+                ended += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+                log.warning("Could not end PID %d: %s", proc.pid, exc)
+        if ended:
+            log.info("Ended '%s' (%d processes)", name, ended)
+            return f"Closed {name}."
+        return f"I don't have permission to close {name}."
 
     # ------------------------------------------------------------------ #
     # Utility

@@ -1,5 +1,5 @@
 """
-VARNA v2.3 - Command Safety & Matching Test Suite
+VARNA - Command Safety & Matching Test Suite
 Tests the 4-gate safety architecture and verifies command matching accuracy.
 
 Run: python test_safety.py
@@ -396,8 +396,9 @@ def audit_commands():
 
 def main():
     """Run all tests."""
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print("="*60)
-    print("VARNA v2.3 - Safety Architecture Test Suite")
+    print("VARNA - Safety Architecture Test Suite")
     print("="*60)
     
     results = {}

@@ -1,1 +1,1 @@
-# VARNA v2.3 - Utilities Package
+# VARNA - Utilities Package

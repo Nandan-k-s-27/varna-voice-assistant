@@ -1,10 +1,7 @@
-# VARNA v2.3 — Dependencies
-# Install with:  pip install -r requirements.txt
-
-# === Core Dependencies ===
-SpeechRecognition>=3.10.0
+# VARNA runtime dependencies (Windows, Python 3.10 - 3.12)
+SpeechRecognition>=3.10.0,<4
 PyAudio>=0.2.14
-pyttsx3>=2.90
+faster-whisper>=1.0.3,<2
 pyperclip>=1.8.0
 pystray>=0.19.0
 Pillow>=10.0.0
@@ -12,21 +9,7 @@ PyGetWindow>=0.0.9
 PyAutoGUI>=0.9.54
 psutil>=5.9.0
 pywin32>=306
-
-# === Offline STT (Speech-to-Text) ===
-# Choose ONE of the following:
-# Option 1: faster-whisper (recommended - better accuracy, ~150MB model)
-faster-whisper>=1.0.0
-
-# Option 2: vosk (lighter weight, faster, ~50MB model)
-# vosk>=0.3.45
-
-# === Enhanced NLP ===
-# Semantic matching for better command recognition
-sentence-transformers>=2.2.0
-
-# Faster fuzzy matching (10x faster than difflib)
 rapidfuzz>=3.0.0
 
-# === Optional Performance ===
-# watchdog>=3.0.0  # For incremental app scanning (optional)
+# Optional: Vosk instead of Whisper ("engine": "vosk" in config.json)
+# vosk>=0.3.45

@@ -27,9 +27,9 @@ share/python-wheels/
 MANIFEST
 
 # PyInstaller
-#  常通常，这些文件是由 PyInstaller 构建的可执行文件产生的。
 *.manifest
 *.spec
+!varna.spec
 
 # Installer logs
 pip-log.txt
