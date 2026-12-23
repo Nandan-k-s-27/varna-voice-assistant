@@ -4,9 +4,9 @@ Runs ONLY whitelisted commands via subprocess.
 Never accepts raw user text — all input must pass through the Parser first.
 
 Supports:
-  - Single command execution (v1.0 compatible)
-  - Sequential chain execution (v1.1)
-  - Robust app-launch fallback (v2.4): tries PATH → common install dirs
+  - Single command execution
+  - Sequential chain execution
+  - Robust app-launch fallback: tries PATH → common install dirs
 """
 
 import re

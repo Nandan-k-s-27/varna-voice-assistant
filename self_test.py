@@ -35,10 +35,10 @@ def _check_parser() -> str:
 
 def _check_imports() -> str:
     import PIL.ImageGrab  # noqa: F401
+    import pyaudio
     import pyautogui  # noqa: F401
     import pygetwindow  # noqa: F401
     import pystray  # noqa: F401
-    import pyaudio
     audio = pyaudio.PyAudio()
     count = audio.get_device_count()
     audio.terminate()

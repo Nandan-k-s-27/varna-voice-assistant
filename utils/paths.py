@@ -7,6 +7,7 @@ when installed, because the install folder may be read-only and is replaced on
 every update.
 """
 
+import contextlib
 import os
 import shutil
 import sys
@@ -56,10 +57,8 @@ def migrate_legacy_file(name: str) -> None:
         return
     source, target = resource_path(name), user_data_path(name)
     if source.is_file() and not target.exists():
-        try:
+        with contextlib.suppress(OSError):
             shutil.copy2(source, target)
-        except OSError:
-            pass
 
 
 def known_folder(name: str) -> Path:

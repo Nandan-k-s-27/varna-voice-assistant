@@ -4,6 +4,7 @@ Filler word removal, Indian accent correction, and text cleaning for command rec
 """
 
 import re
+
 from utils.logger import get_logger
 
 log = get_logger(__name__)
@@ -37,7 +38,6 @@ _ACCENT_CORRECTIONS = {
     "git hub": "github", "get hub": "github", "kit hub": "github",
     "g mail": "gmail", "gee mail": "gmail", "ji mail": "gmail",
     "linked in": "linkedin", "linkin": "linkedin",
-    "what's app": "whatsapp",
     "net flicks": "netflix", "net flex": "netflix", "netfliks": "netflix",
     "flip kart": "flipkart", "flip cart": "flipkart",
     "stack overflow": "stackoverflow", "stack over flow": "stackoverflow",
@@ -86,7 +86,7 @@ _ACCENT_CORRECTIONS = {
 }
 _ACCENT_PATTERNS = sorted(_ACCENT_CORRECTIONS.items(), key=lambda x: len(x[0]), reverse=True)
 
-# Pre-compile accent correction regexes for speed (v3.2 optimization)
+# Pre-compile accent correction regexes for speed
 _COMPILED_ACCENT_PATTERNS = [
     (re.compile(r"\b" + re.escape(wrong) + r"\b"), right, wrong)
     for wrong, right in _ACCENT_PATTERNS
@@ -246,20 +246,7 @@ _OBJECT_ALIASES = {
 }
 
 
-def clean_text(text: str) -> str:
-    """
-    Convenience function for quick text cleaning.
-    
-    Args:
-        text: Raw user input.
-    
-    Returns:
-        Cleaned text with filler words removed.
-    """
-    return TextNormalizer.clean(text)
-
-
-# Pre-compile STT punctuation stripping regex (v3.2 optimization)
+# Pre-compile STT punctuation stripping regex
 _STT_PUNCT_TRAIL = re.compile(r'[.,!?;:…]+$')
 _STT_PUNCT_LEAD = re.compile(r'^[.,!?;:…]+')
 _MULTI_SPACE = re.compile(r'\s+')
@@ -318,8 +305,6 @@ class TextNormalizer:
     def fuzzy_match(text: str, candidates: list[str], threshold: float = 0.7) -> str | None:
         """
         Find the closest matching command from candidates.
-        
-        DEPRECATED: Use FuzzyMatcher.match() instead.
 
         Uses difflib.get_close_matches with a configurable threshold.
 
@@ -332,7 +317,7 @@ class TextNormalizer:
             Best matching candidate, or None.
         """
         from difflib import get_close_matches
-        
+
         if not text or not candidates:
             return None
 
@@ -417,18 +402,3 @@ class TextNormalizer:
         param = parts[1] if len(parts) > 1 else None
 
         return intent, obj, param
-    
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def normalize_app_name(name: str) -> str:
-        """
-        Normalize an application name to its canonical form.
-        
-        Args:
-            name: Raw app name from user input.
-        
-        Returns:
-            Canonical app name if alias exists, else original.
-        """
-        name_lower = name.lower().strip()
-        return _OBJECT_ALIASES.get(name_lower, name_lower)

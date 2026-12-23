@@ -5,16 +5,18 @@ import sys
 import threading
 import time
 import uuid
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+import actions
+import assistant
 import main
 import window_manager
 from context import SessionContext
 from macros import MacroManager
 from parser import Parser
+from services import Services
 from single_instance import SingleInstance
 from tests.conftest import ROOT
 
@@ -62,10 +64,9 @@ def test_main_does_not_start_when_already_running(monkeypatch):
 @pytest.fixture
 def app(monkeypatch, tmp_path):
     keyboard = MagicMock()
-    monkeypatch.setattr(main, "pyautogui", keyboard)
-    monkeypatch.setattr(main.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(main, "_get_active_app", lambda: "unknown")
-    s = SimpleNamespace(
+    monkeypatch.setattr(actions, "pyautogui", keyboard)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    s = Services(
         parser=Parser(), executor=MagicMock(), context=SessionContext(), monitor=MagicMock(),
         macros=MacroManager(tmp_path / "m.json"), win_mgr=MagicMock(), app_mgr=MagicMock(),
         speaker=MagicMock(), tray=MagicMock(), listener=MagicMock())
@@ -74,8 +75,7 @@ def app(monkeypatch, tmp_path):
     s.win_mgr.is_browser_active.return_value = None
     s.app_mgr.close.return_value = "Closed"
     s.keyboard = keyboard
-    s.say = lambda text: main._handle_phrase(text, s.parser, s.executor, s.context, s.monitor, s.macros,
-                                             s.win_mgr, s.app_mgr, s.speaker, s.tray, s.listener)
+    s.say = lambda text: assistant.handle_phrase(text, s)
     return s
 
 
@@ -127,7 +127,7 @@ def test_exit_works_with_punctuation(app, phrase):
     ("date and time", ["date and time"]),
 ])
 def test_split_commands(text, parts):
-    assert main._split_commands(text) == parts
+    assert assistant.split_commands(text) == parts
 
 
 class Window:

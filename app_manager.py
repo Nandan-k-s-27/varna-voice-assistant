@@ -17,7 +17,6 @@ Closing:
 
 import json
 import os
-import re
 import subprocess
 import threading
 from difflib import get_close_matches
@@ -292,10 +291,10 @@ class AppManager:
         """Load cached app index from apps.json."""
         if _APPS_CACHE.exists():
             try:
-                with open(_APPS_CACHE, "r", encoding="utf-8") as fh:
+                with open(_APPS_CACHE, encoding="utf-8") as fh:
                     self.apps = json.load(fh)
                 log.info("Loaded %d apps from cache.", len(self.apps))
-            except (json.JSONDecodeError, IOError) as exc:
+            except (OSError, json.JSONDecodeError) as exc:
                 log.warning("Cache load failed: %s", exc)
                 self.apps = {}
 
@@ -305,7 +304,7 @@ class AppManager:
             with open(_APPS_CACHE, "w", encoding="utf-8") as fh:
                 json.dump(self.apps, fh, indent=2, ensure_ascii=False)
             log.info("Saved %d apps to cache.", len(self.apps))
-        except IOError as exc:
+        except OSError as exc:
             log.error("Cache save failed: %s", exc)
 
     # ------------------------------------------------------------------ #
@@ -446,7 +445,7 @@ class AppManager:
         if process and process not in _PROTECTED_PROCESSES:
             wanted.add(process)
         own_pid = os.getpid()
-        running: dict[int, "psutil.Process"] = {}
+        running: dict[int, psutil.Process] = {}
         for proc in psutil.process_iter(["name"]):
             stem = (proc.info["name"] or "").lower().removesuffix(".exe")
             if stem in wanted and proc.pid != own_pid:

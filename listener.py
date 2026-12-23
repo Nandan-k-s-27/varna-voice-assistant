@@ -6,6 +6,7 @@ Audio is transcribed on this PC. It is only ever sent to Google if the user
 sets "allow_cloud_fallback" to true in the "stt" section of config.json.
 """
 
+import contextlib
 import re
 import time
 
@@ -141,10 +142,8 @@ class Listener:
         if self._mic_failures <= 3 or self._mic_failures % 20 == 0:
             log.error("Microphone unavailable (attempt %d): %s", self._mic_failures, exc)
         time.sleep(delay)
-        try:
+        with contextlib.suppress(OSError, AttributeError):  # still unplugged: next call retries
             self.mic = sr.Microphone()
-        except (OSError, AttributeError):
-            pass  # still unplugged, try again on the next call
 
     def _transcribe(self, audio) -> str | None:
         """Transcribe one recording exactly once."""

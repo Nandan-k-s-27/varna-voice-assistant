@@ -3,6 +3,7 @@ VARNA - Centralized Logger
 One rotating log file shared by every module.
 """
 
+import contextlib
 import logging
 import sys
 from logging.handlers import RotatingFileHandler
@@ -29,10 +30,8 @@ def _configure() -> None:
 
     # The packaged app has no console, so sys.stdout is None there.
     if sys.stdout is not None:
-        try:
+        with contextlib.suppress(AttributeError, ValueError):
             sys.stdout.reconfigure(errors="replace")
-        except (AttributeError, ValueError):
-            pass
         console = logging.StreamHandler(sys.stdout)
         console.setFormatter(formatter)
         root.addHandler(console)

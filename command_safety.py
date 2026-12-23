@@ -15,9 +15,9 @@ This module prevents:
 """
 
 import re
-from enum import Enum, auto
 from dataclasses import dataclass
-from typing import Optional
+from enum import Enum, auto
+
 from utils.logger import get_logger
 
 log = get_logger(__name__)
@@ -226,7 +226,7 @@ class SafetyVerdict:
 class CommandSafetyEngine:
     """
     4-Gate safety engine for command execution.
-    
+
     Gate 1: Risk-based threshold check
     Gate 2: Phonetic/exact keyword safeguard
     Gate 3: Two-step confirmation for critical commands
@@ -234,7 +234,6 @@ class CommandSafetyEngine:
     """
 
     def __init__(self):
-        self._stats = {"blocked": 0, "confirmed": 0, "passed": 0}
         log.info("CommandSafetyEngine initialized")
 
     # ------------------------------------------------------------------ #
@@ -244,13 +243,13 @@ class CommandSafetyEngine:
     def detect_category(self, text: str) -> IntentCategory:
         """
         Detect the intent category of the input text.
-        
+
         This is Gate 4 — isolates commands to their domain
         so fuzzy matching only happens within the correct category.
-        
+
         Args:
             text: Normalized user input.
-        
+
         Returns:
             IntentCategory enum value.
         """
@@ -270,38 +269,22 @@ class CommandSafetyEngine:
     # Gate 2: Phonetic Safeguard — exact keyword check
     # ------------------------------------------------------------------ #
 
-    def is_exact_only_command(self, text: str) -> bool:
-        """
-        Check if the text contains a dangerous keyword that
-        must only be triggered by exact match.
-        
-        Args:
-            text: Normalized user input.
-        
-        Returns:
-            True if this command should ONLY match exactly.
-        """
-        text_lower = text.lower().strip()
-        return text_lower in EXACT_ONLY_KEYWORDS
 
     def contains_safeguard_word(self, candidate: str) -> bool:
         """
         Check if a candidate command contains a dangerous keyword.
-        
+
         If it does, it should NEVER be matched via fuzzy/phonetic.
         It must only be reached by exact match.
-        
+
         Args:
             candidate: Command key being considered.
-        
+
         Returns:
             True if the candidate is a safeguarded command.
         """
         candidate_lower = candidate.lower()
-        for word in SAFEGUARD_WORDS:
-            if word in candidate_lower:
-                return True
-        return False
+        return any(word in candidate_lower for word in SAFEGUARD_WORDS)
 
     # ------------------------------------------------------------------ #
     # Gate 1: Risk-Based Threshold
@@ -310,10 +293,10 @@ class CommandSafetyEngine:
     def get_threshold_for_category(self, category: IntentCategory) -> float:
         """
         Get the similarity threshold for a specific category.
-        
+
         Args:
             category: Intent category.
-        
+
         Returns:
             Minimum similarity threshold (0.0 to 1.0).
         """
@@ -323,11 +306,11 @@ class CommandSafetyEngine:
     def get_risk_level(self, text: str, category: IntentCategory = None) -> RiskLevel:
         """
         Determine risk level of a command.
-        
+
         Args:
             text: Command text.
             category: Pre-detected category (optional).
-        
+
         Returns:
             RiskLevel enum.
         """
@@ -358,18 +341,15 @@ class CommandSafetyEngine:
     def needs_two_step_confirmation(self, matched_command: str) -> bool:
         """
         Check if a matched command requires two-step confirmation.
-        
+
         Args:
             matched_command: The command key that was matched.
-        
+
         Returns:
             True if confirmation is needed before execution.
         """
-        cmd_lower = matched_command.lower().strip()
-        for keyword in CONFIRMATION_REQUIRED:
-            if keyword in cmd_lower:
-                return True
-        return False
+        command = matched_command.lower()
+        return any(keyword in command for keyword in CONFIRMATION_REQUIRED)
 
     # ------------------------------------------------------------------ #
     # Combined Safety Evaluation
@@ -384,18 +364,18 @@ class CommandSafetyEngine:
     ) -> SafetyVerdict:
         """
         Full 4-gate safety evaluation of a command match.
-        
+
         Args:
             input_text: What the user said (normalized).
             matched_command: What the system matched.
             match_confidence: Match confidence (0.0 to 1.0).
             match_method: How it was matched ("exact", "fuzzy", "phonetic", etc.)
-        
+
         Returns:
             SafetyVerdict with decision.
         """
         input_lower = input_text.lower().strip()
-        cmd_lower = matched_command.lower().strip()
+        matched_command.lower().strip()
 
         # Detect categories
         input_category = self.detect_category(input_text)
@@ -408,7 +388,6 @@ class CommandSafetyEngine:
         # --- Gate 1: Exact matches always pass ---
         if match_method == "exact":
             needs_confirm = self.needs_two_step_confirmation(matched_command)
-            self._stats["passed"] += 1
             return SafetyVerdict(
                 allowed=True,
                 needs_confirmation=needs_confirm,
@@ -424,7 +403,6 @@ class CommandSafetyEngine:
             # Check if the input ALSO contains the safeguard word
             input_has_dangerous = any(w in input_lower for w in SAFEGUARD_WORDS)
             if not input_has_dangerous:
-                self._stats["blocked"] += 1
                 log.warning(
                     "SAFETY BLOCKED: '%s' → '%s' (dangerous command via %s, "
                     "input lacks safeguard keyword)",
@@ -444,14 +422,13 @@ class CommandSafetyEngine:
 
         # --- Gate 4: Intent Isolation ---
         # If input and command are in DIFFERENT categories, block unless very high confidence
-        if (input_category != IntentCategory.UNKNOWN and 
+        if (input_category != IntentCategory.UNKNOWN and
             cmd_category != IntentCategory.UNKNOWN and
             input_category != cmd_category):
-            
+
             # Cross-category match: require much higher threshold
             cross_threshold = max(threshold, 0.90)
             if match_confidence < cross_threshold:
-                self._stats["blocked"] += 1
                 log.warning(
                     "SAFETY BLOCKED: '%s' [%s] → '%s' [%s] (cross-category, "
                     "confidence %.2f < %.2f)",
@@ -474,7 +451,6 @@ class CommandSafetyEngine:
 
         # --- Gate 1: Risk-Based Threshold ---
         if match_confidence < threshold:
-            self._stats["blocked"] += 1
             log.warning(
                 "SAFETY BLOCKED: '%s' → '%s' (confidence %.2f < threshold %.2f for %s)",
                 input_text, matched_command, match_confidence, threshold, risk.value
@@ -492,10 +468,7 @@ class CommandSafetyEngine:
 
         # --- Gate 3: Two-Step Confirmation ---
         needs_confirm = self.needs_two_step_confirmation(matched_command)
-        if needs_confirm:
-            self._stats["confirmed"] += 1
-        else:
-            self._stats["passed"] += 1
+
 
         return SafetyVerdict(
             allowed=True,
@@ -510,39 +483,6 @@ class CommandSafetyEngine:
     # Category-Based Command Filtering
     # ------------------------------------------------------------------ #
 
-    def filter_commands_by_category(
-        self,
-        category: IntentCategory,
-        all_commands: dict[str, str],
-    ) -> dict[str, str]:
-        """
-        Filter commands to only those matching the detected category.
-        Falls back to ALL commands if category is UNKNOWN.
-        
-        Args:
-            category: Detected intent category.
-            all_commands: Full command dict {key: powershell_cmd}.
-        
-        Returns:
-            Filtered command dict.
-        """
-        if category == IntentCategory.UNKNOWN:
-            return all_commands
-
-        filtered = {}
-        for key, cmd in all_commands.items():
-            cmd_category = self.detect_category(key)
-            if cmd_category == category or cmd_category == IntentCategory.UNKNOWN:
-                filtered[key] = cmd
-
-        # If filtering is too aggressive (< 3 results), include UNKNOWN too
-        if len(filtered) < 3:
-            log.debug("Category filter too aggressive (%d results), using all commands", len(filtered))
-            return all_commands
-
-        log.debug("Filtered %d → %d commands for category %s",
-                  len(all_commands), len(filtered), category.name)
-        return filtered
 
     def filter_keys_by_category(
         self,
@@ -568,10 +508,10 @@ class CommandSafetyEngine:
         """
         Remove dangerous commands from fuzzy matching candidates.
         These commands should ONLY be triggered by exact match.
-        
+
         Args:
             candidates: List of command keys.
-        
+
         Returns:
             Filtered list with dangerous commands removed.
         """
@@ -585,13 +525,7 @@ class CommandSafetyEngine:
     # Stats
     # ------------------------------------------------------------------ #
 
-    def get_stats(self) -> dict:
-        """Get safety gate statistics."""
-        return dict(self._stats)
 
-    def reset_stats(self) -> None:
-        """Reset statistics."""
-        self._stats = {"blocked": 0, "confirmed": 0, "passed": 0}
 
 
 # ====================================================================== #

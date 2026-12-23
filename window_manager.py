@@ -10,8 +10,14 @@ Provides:
   - Fallback to AppManager for unknown apps
 """
 
+import difflib
 import os
 import time
+
+import pyautogui
+import pygetwindow as gw
+import win32con
+import win32gui
 
 from utils.logger import get_logger
 
@@ -25,19 +31,6 @@ def set_app_manager(mgr):
     global _app_manager
     _app_manager = mgr
 
-try:
-    import pygetwindow as gw
-    _HAS_GW = True
-except ImportError:
-    _HAS_GW = False
-    log.warning("pygetwindow not installed — window intelligence disabled.")
-
-try:
-    import pyautogui
-    pyautogui.FAILSAFE = False
-    _HAS_AUTO = True
-except ImportError:
-    _HAS_AUTO = False
 
 # Map friendly app names → process names for window title matching
 _TITLE_HINTS = {
@@ -130,9 +123,6 @@ class WindowManager:
     @staticmethod
     def _find_windows(app_name: str) -> list:
         """Find windows whose title contains the app hint with fuzzy fallback."""
-        if not _HAS_GW:
-            return []
-
         hint = _TITLE_HINTS.get(app_name.lower(), app_name)
 
         # 1. Exact substring match (fast)
@@ -147,13 +137,12 @@ class WindowManager:
             return windows
 
         # 2. Fuzzy fallback — match against all window titles
-        import difflib
         all_windows = [w for w in gw.getAllWindows() if w.title and w.title.strip()]
         for w in all_windows:
             title_lower = w.title.lower()
             if _is_own_window(title_lower):
                 continue
-                
+
             # Check if any word in the title fuzzy-matches the app name
             title_words = title_lower.split()
             for word in title_words:
@@ -221,9 +210,6 @@ class WindowManager:
     # ------------------------------------------------------------------ #
     def minimize(self, app_name: str) -> str:
         """Minimize the app window."""
-        if not _HAS_GW:
-            return "Cannot minimize — pygetwindow not installed."
-
         windows = self._find_windows(app_name)
         if windows:
             try:
@@ -237,9 +223,6 @@ class WindowManager:
     # ------------------------------------------------------------------ #
     def maximize(self, app_name: str) -> str:
         """Maximize the app window."""
-        if not _HAS_GW:
-            return "Cannot maximize — pygetwindow not installed."
-
         windows = self._find_windows(app_name)
         if windows:
             try:
@@ -253,9 +236,6 @@ class WindowManager:
     # ------------------------------------------------------------------ #
     def restore(self, app_name: str) -> str:
         """Restore a minimized app window."""
-        if not _HAS_GW:
-            return "Cannot restore — pygetwindow not installed."
-
         windows = self._find_windows(app_name)
         if windows:
             if _focus(windows[0]):
@@ -266,9 +246,6 @@ class WindowManager:
     # ------------------------------------------------------------------ #
     def switch_to(self, app_name: str) -> str:
         """Bring the app to front / focus it."""
-        if not _HAS_GW:
-            return "Cannot switch — pygetwindow not installed."
-
         windows = self._find_windows(app_name)
         if windows:
             if _focus(windows[0]):
@@ -280,18 +257,31 @@ class WindowManager:
     @staticmethod
     def show_desktop() -> str:
         """Minimize all windows (Win+D)."""
-        if _HAS_AUTO:
-            pyautogui.hotkey("win", "d")
-            log.info("Show desktop (Win+D)")
-            return "Showing desktop."
-        return "Cannot show desktop — pyautogui not installed."
+        pyautogui.hotkey("win", "d")
+        return "Showing desktop."
+
+    @staticmethod
+    def minimize_active() -> str:
+        """Minimize the window in front. (Win+Down only un-maximizes a maximized one.)"""
+        return WindowManager._show_active(win32con.SW_MINIMIZE, "Minimized")
+
+    @staticmethod
+    def maximize_active() -> str:
+        """Maximize the window in front."""
+        return WindowManager._show_active(win32con.SW_MAXIMIZE, "Maximized")
+
+    @staticmethod
+    def _show_active(command: int, done: str) -> str:
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd or win32gui.GetClassName(hwnd) in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            return "There is no active window."
+        win32gui.ShowWindow(hwnd, command)
+        return f"{done} this window"
 
     # ------------------------------------------------------------------ #
     @staticmethod
     def get_active_window_title() -> str | None:
         """Return the title of the currently focused window."""
-        if not _HAS_GW:
-            return None
         try:
             win = gw.getActiveWindow()
             return win.title if win else None
@@ -317,8 +307,3 @@ class WindowManager:
         if "firefox" in title_lower or "mozilla" in title_lower:
             return "firefox"
         return None
-
-    # ------------------------------------------------------------------ #
-    def is_app_running(self, app_name: str) -> bool:
-        """Check if any window for the app exists."""
-        return len(self._find_windows(app_name)) > 0

@@ -19,8 +19,8 @@ Runs in a background thread alongside the main voice loop.
 import gc
 import threading
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from utils.logger import get_logger
 from utils.paths import resource_path
@@ -66,16 +66,19 @@ class TrayUI:
     Thread-safe: call update_*() methods from any thread.
     """
 
-    def __init__(self, on_exit: Callable[[], None] | None = None):
+    def __init__(self, on_exit: Callable[[], None] | None = None,
+                 paused: threading.Event | None = None):
         """
         Args:
             on_exit: Called when the user picks Exit in a menu.
+            paused: Set while VARNA should not listen, toggled from the menus.
         """
+        self._paused = paused or threading.Event()
         self._on_exit = on_exit
         self._closed = False
         self._thread: threading.Thread | None = None
         self._root: tk.Tk | None = None
-        self._tray: "pystray.Icon | None" = None
+        self._tray: pystray.Icon | None = None
         self._expanded = False
 
         # State
@@ -91,8 +94,7 @@ class TrayUI:
         self._sv_result: tk.StringVar | None = None
 
         # Image references (prevent GC)
-        self._img_small: "ImageTk.PhotoImage | None" = None
-        self._img_large: "ImageTk.PhotoImage | None" = None
+        self._img_small: ImageTk.PhotoImage | None = None
 
         # Widget refs
         self._card_frame: tk.Frame | None = None
@@ -171,7 +173,7 @@ class TrayUI:
             self._closed = True
             # Tk objects must be freed on the thread that created them.
             self._sv_status = self._sv_speech = self._sv_command = self._sv_result = None
-            self._img_small = self._img_large = None
+            self._img_small = None
             self._sunflower_label = self._card_frame = self._status_dot = None
             self._container = self._root = None
             gc.collect()
@@ -235,22 +237,17 @@ class TrayUI:
 
     # ─────────────────────────────────────────────────────────────────── #
     def _load_images(self):
-        """Load & resize the sunflower PNG for small and large states."""
+        """Load & resize the sunflower PNG."""
         try:
             logo_path = _resolve_asset("varna_logo.png")
             pil_img = Image.open(str(logo_path)).convert("RGBA")
             small = pil_img.resize(
                 (_SUNFLOWER_SIZE_SMALL, _SUNFLOWER_SIZE_SMALL), Image.LANCZOS
             )
-            large = pil_img.resize(
-                (_SUNFLOWER_SIZE_LARGE, _SUNFLOWER_SIZE_LARGE), Image.LANCZOS
-            )
             self._img_small = ImageTk.PhotoImage(small)
-            self._img_large = ImageTk.PhotoImage(large)
         except Exception as exc:
             log.warning("Could not load sunflower image: %s — using fallback", exc)
             self._img_small = None
-            self._img_large = None
 
     # ─────────────────────────────────────────────────────────────────── #
     def _build_card(self):
@@ -428,10 +425,7 @@ class TrayUI:
             return
         self._pulse_step = (self._pulse_step + 1) % 40
         # Simple brightness ramp
-        if self._pulse_step < 20:
-            ratio = self._pulse_step / 20
-        else:
-            ratio = (40 - self._pulse_step) / 20
+        ratio = self._pulse_step / 20 if self._pulse_step < 20 else (40 - self._pulse_step) / 20
         r = int(0 + ratio * 0)
         g = int(160 + ratio * 50)
         b = int(160 + ratio * 51)
@@ -452,6 +446,7 @@ class TrayUI:
                        font=("Segoe UI", 9), border=0)
         menu.add_command(label="Show Panel" if not self._expanded else "Hide Panel",
                          command=self._toggle_expand)
+        menu.add_command(label=self._pause_label(), command=self._toggle_pause)
         menu.add_separator()
         menu.add_command(label="Exit VARNA", command=self._exit_from_tray)
         try:
@@ -468,6 +463,7 @@ class TrayUI:
             menu = pystray.Menu(
                 pystray.MenuItem("Show", self._show_overlay),
                 pystray.MenuItem("Hide", self._hide_overlay),
+                pystray.MenuItem(self._pause_label, self._toggle_pause),
                 pystray.MenuItem("Exit", self._exit_from_tray),
             )
             self._tray = pystray.Icon("VARNA", image, "VARNA Voice Assistant", menu)
@@ -494,6 +490,18 @@ class TrayUI:
 
     def _hide_overlay(self, *_):
         self._on_ui(lambda: self._root.withdraw())
+
+    def _pause_label(self, *_) -> str:
+        return "Resume listening" if self._paused.is_set() else "Pause listening"
+
+    def _toggle_pause(self, *_):
+        if self._paused.is_set():
+            self._paused.clear()
+            self.update_status("Listening ...")
+        else:
+            self._paused.set()
+            self.update_status("Paused")
+        log.info("Listening %s.", "paused" if self._paused.is_set() else "resumed")
 
     def _exit_from_tray(self, *_):
         """End the whole assistant, not just the overlay."""

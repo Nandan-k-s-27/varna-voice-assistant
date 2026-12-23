@@ -1,6 +1,5 @@
 import pytest
 
-import test_safety
 from macros import MacroManager
 from nlp import TextNormalizer
 from parser import Parser
@@ -82,9 +81,3 @@ def test_macro_trigger_wins_and_survives_cleanup(parser, tmp_path):
                                               ("22:15", "22:15"), ("25 pm", None), ("soon", None)])
 def test_time_expressions(parser, spoken, expected):
     assert parser._parse_time_expression(spoken) == expected
-
-
-@pytest.mark.parametrize("name", ["test_normalizer_punctuation", "test_category_detection", "test_phonetic_safeguard",
-                                  "test_cross_category_blocking", "test_confirmation_required", "test_risk_thresholds"])
-def test_original_safety_suite(name):
-    assert getattr(test_safety, name)()

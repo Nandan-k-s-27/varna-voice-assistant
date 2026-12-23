@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 import speech_recognition as sr
 
+import actions
 import listener as listener_module
 import main
 from stt_engine import find_local_model
@@ -65,14 +66,14 @@ def run(monkeypatch, tmp_path):
         fakes["windows"].smart_open.return_value = ("launched", "Opened")
         monkeypatch.setattr(main, "Speaker", lambda: fakes["speaker"])
 
-        def make_tray(on_exit):
+        def make_tray(on_exit, paused):
             microphone.on_finished = on_exit
             return fakes["tray"]
         monkeypatch.setattr(main, "TrayUI", make_tray)
         monkeypatch.setattr(main, "Executor", lambda: fakes["executor"])
         monkeypatch.setattr(main, "WindowManager", lambda: fakes["windows"])
         monkeypatch.setattr(main, "AppManager", MagicMock())
-        monkeypatch.setattr(main, "pyautogui", fakes["keyboard"])
+        monkeypatch.setattr(actions, "pyautogui", fakes["keyboard"])
         monkeypatch.setattr(main.Shutdown, "GRACE_SECONDS", 3600)  # don't end the test runner
         started = time.monotonic()
         fakes["exit_code"] = main._run()

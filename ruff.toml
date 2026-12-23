@@ -1,0 +1,9 @@
+line-length = 120
+target-version = "py310"
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM"]
+ignore = [
+    "E501",    # long phrase lists are easier to read on one line
+    "SIM112",  # Windows spells variables like ProgramFiles in mixed case
+]

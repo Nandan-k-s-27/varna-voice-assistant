@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.6.0
+
+### New
+- **Say "Varna" first if you like:** "Varna, open Notepad". With `"require_wake_word": true` in the `listener` settings, VARNA ignores everything else.
+- **Pause listening** from the sunflower's right-click menu, the tray icon, or by saying "pause listening". The microphone is not used while paused.
+- When a command is unclear, VARNA asks "Did you mean ...?" and runs it only after a yes. Risky commands are never suggested.
+
+### Improved
+- Better recognition in noisy rooms. VARNA tells the speech engine which words to expect, so "minimize notepad" is no longer heard as "minimize no text". The list is `vocabulary` in the `stt` settings.
+- VARNA no longer answers conversations that are not meant for it.
+
+### Fixed
+- "Scroll down" hardly moved the page. It now scrolls five steps, and "scroll down a lot" and "a little" work.
+- "Minimize this" only shrank a maximized window instead of minimizing it.
+- "Type, how are you" works with the comma that Whisper adds.
+
+### Under the hood
+- Removed 14 unused modules, unused settings and the `rapidfuzz` dependency.
+- `main.py` is split into `assistant.py`, `actions.py`, `conversation.py`, `dictation.py`, `file_search.py`, `key_commands.py` and `services.py`.
+- Stricter safety tests, a test that runs every known phrase, and a lint check for every change.
+
 ## 2.5.0
 
 ### Fixed: commands running twice ([#1](https://github.com/Nandan-k-s-27/varna-voice-assistant/issues/1))

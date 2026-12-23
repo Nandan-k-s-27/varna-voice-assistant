@@ -14,7 +14,7 @@ from utils.paths import resource_path, user_data_path
 
 def _read(path) -> dict:
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else {}
     except FileNotFoundError:

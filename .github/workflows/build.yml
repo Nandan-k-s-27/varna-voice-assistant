@@ -35,6 +35,9 @@ jobs:
         shell: bash
         run: test "$GITHUB_REF_NAME" = "v$(python -c 'import version; print(version.__version__)')"
 
+      - name: Lint
+        run: ruff check --output-format github .
+
       - name: Download speech model
         run: python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-base', local_dir='models/whisper/base')"
 

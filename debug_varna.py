@@ -3,10 +3,11 @@ VARNA - Standalone Debug Script
 Run this to troubleshoot hardware or dependency issues.
 """
 
-import sys
 import json
+import sys
 
 from utils.paths import user_data_path
+
 
 def print_header(text):
     print(f"\n{'='*60}")
@@ -58,7 +59,7 @@ def check_app_index():
         print("⚠️  apps.json MISSING - Universal app control will be limited.")
         return False
     try:
-        with open(cache_path, "r", encoding="utf-8") as f:
+        with open(cache_path, encoding="utf-8") as f:
             data = json.load(f)
             print(f"✅ Index found: {len(data)} apps indexed.")
             return True
@@ -72,7 +73,7 @@ def check_window_mgr():
         import win32gui
         hwnd = win32gui.GetForegroundWindow()
         title = win32gui.GetWindowText(hwnd)
-        print(f"✅ Active window detection OK")
+        print("✅ Active window detection OK")
         print(f"   Foreground: '{title}'")
         return True
     except Exception as e:
@@ -85,13 +86,13 @@ def main():
     print_header("VARNA SYSTEM DIAGNOSTICS")
     print(f"Python: {sys.version.split(' ')[0]}")
     print(f"OS:     {sys.platform}")
-    
+
     missing = check_dependencies()
     check_mic()
     check_speech_model()
     check_app_index()
     check_window_mgr()
-    
+
     print_header("DIAGNOSTICS COMPLETE")
     if missing:
         print(f"Recommendation: pip install {' '.join(missing)}")

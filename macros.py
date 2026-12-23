@@ -37,7 +37,7 @@ class MacroManager:
         """Load macros from disk."""
         if self._path.exists():
             try:
-                with open(self._path, "r", encoding="utf-8") as fh:
+                with open(self._path, encoding="utf-8") as fh:
                     self._macros = json.load(fh)
                 log.info("Loaded %d macros from %s", len(self._macros), self._path.name)
             except (json.JSONDecodeError, OSError) as exc:

@@ -14,7 +14,7 @@ Performance modes:
 Dynamic switching:
   - Auto-switches to tiny model when CPU > 70%
 
-Hybrid Confidence Switching (v2.2):
+Hybrid Confidence Switching:
   - Captures Whisper confidence (avg token probability)
   - If confidence < threshold, re-runs with alternate model
   - 80% commands ultra fast, 20% complex auto-corrected
@@ -26,13 +26,13 @@ Usage:
 """
 
 import json
-import os
 import sys
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from pathlib import Path
 from enum import Enum
+from pathlib import Path
+
 from utils.config import load_config as _load_config
 from utils.logger import get_logger
 from utils.paths import is_frozen, resource_path, user_data_path
@@ -148,6 +148,7 @@ class WhisperEngine(STTEngine):
         auto_switch: bool = False,
         min_confidence: float = 0.45,
         language: str = "en",
+        vocabulary: str = "",
     ):
         """
         Initialize the Whisper engine.
@@ -157,6 +158,7 @@ class WhisperEngine(STTEngine):
             compute_type: Quantization type (int8/float16/float32).
             performance_mode: Performance mode (overrides model_name if set).
             auto_switch: If True, auto-switch to tiny when CPU > 70%.
+            vocabulary: Words to expect, so "minimize notepad" is not heard as "no text".
         """
         # Handle performance mode
         if performance_mode is not None:
@@ -172,6 +174,7 @@ class WhisperEngine(STTEngine):
         self.auto_switch = auto_switch
         self.min_confidence = min_confidence
         self.language = language
+        self.vocabulary = vocabulary
         self.model = None
         self._models_cache: dict[str, object] = {}  # Cache loaded models
         self._initialized = False
@@ -183,7 +186,7 @@ class WhisperEngine(STTEngine):
     def _load_model(self, model_name: str | None = None) -> None:
         """Load the Whisper model."""
         target_model = model_name or self.model_name
-        
+
         # Check cache first
         if target_model in self._models_cache:
             self.model = self._models_cache[target_model]
@@ -233,20 +236,17 @@ class WhisperEngine(STTEngine):
         # Never start a download in the middle of a command.
         if not self.auto_switch:
             return
-        
+
         cpu_usage = _get_cpu_usage()
-        
+
         with self._lock:
             if (cpu_usage > 70.0 and self._current_model_name != "tiny"
                     and find_local_model("tiny") is not None):
                 log.info("CPU usage %.1f%% > 70%%, switching to tiny model", cpu_usage)
                 self._load_model("tiny")
-            elif cpu_usage < 50.0 and self._current_model_name == "tiny":
-                # Switch back to configured model when CPU is low
-                if self._current_model_name != self.model_name:
-                    log.info("CPU usage %.1f%% < 50%%, switching back to %s", 
-                             cpu_usage, self.model_name)
-                    self._load_model(self.model_name)
+            elif cpu_usage < 50.0 and self._current_model_name == "tiny" != self.model_name:
+                log.info("CPU usage %.1f%% < 50%%, switching back to %s", cpu_usage, self.model_name)
+                self._load_model(self.model_name)
 
     def transcribe(self, audio_data) -> str | None:
         """Transcribe audio using Whisper."""
@@ -258,21 +258,21 @@ class WhisperEngine(STTEngine):
                      result.confidence, self.min_confidence, result.text)
             return None
         return result.text
-    
+
     def transcribe_with_confidence(
-        self, 
+        self,
         audio_data,
         confidence_threshold: float = 0.6,
         enable_fallback: bool = True
     ) -> TranscriptionResult | None:
         """
         Transcribe audio with confidence score and optional fallback.
-        
+
         Args:
             audio_data: Audio data to transcribe.
             confidence_threshold: If confidence below this, try fallback model.
             enable_fallback: Whether to use fallback on low confidence.
-            
+
         Returns:
             TranscriptionResult with text, confidence, and model info.
         """
@@ -290,39 +290,39 @@ class WhisperEngine(STTEngine):
 
             # Transcribe with current model
             result = self._transcribe_samples(samples)
-            
+
             if result is None:
                 return None
-            
+
             # Check confidence and try fallback if needed
-            if (enable_fallback and 
+            if (enable_fallback and
                 result.confidence < confidence_threshold and
                 self._current_model_name == "tiny" and
                 find_local_model("base") is not None):
-                
+
                 log.info("Low confidence (%.2f < %.2f), trying fallback model",
                         result.confidence, confidence_threshold)
-                
+
                 # Try with base model
                 self._load_model("base")
                 fallback_result = self._transcribe_samples(samples)
-                
+
                 # Switch back to tiny
                 self._load_model("tiny")
-                
+
                 if fallback_result and fallback_result.confidence > result.confidence:
                     fallback_result.was_fallback = True
                     log.info("Fallback improved: '%s' (conf=%.2f) → '%s' (conf=%.2f)",
                             result.text, result.confidence,
                             fallback_result.text, fallback_result.confidence)
                     return fallback_result
-            
+
             return result
 
         except Exception as e:
             log.error("Whisper transcription error: %s", e)
             return None
-    
+
     def _transcribe_samples(self, samples) -> TranscriptionResult | None:
         """Internal transcription with confidence extraction."""
         try:
@@ -337,14 +337,15 @@ class WhisperEngine(STTEngine):
                 vad_parameters=dict(
                     min_silence_duration_ms=300,
                     speech_pad_ms=200,
-                )
+                ),
+                hotwords=self.vocabulary or None,
             )
 
             # Collect all segments and calculate confidence
             text_parts = []
             total_logprob = 0.0
             segment_count = 0
-            
+
             for segment in segments:
                 # Whisper itself thinks this stretch is not speech.
                 if segment.no_speech_prob > 0.6 and segment.avg_logprob < -0.7:
@@ -355,10 +356,10 @@ class WhisperEngine(STTEngine):
                 segment_count += 1
 
             text = " ".join(text_parts).lower().strip()
-            
+
             if not text:
                 return None
-            
+
             # Convert avg log probability to confidence (0-1)
             # avg_logprob typically ranges from -2.0 (low) to 0 (high)
             if segment_count > 0:
@@ -367,17 +368,17 @@ class WhisperEngine(STTEngine):
                 confidence = max(0.0, min(1.0, (avg_logprob + 2.0) / 2.0))
             else:
                 confidence = 0.5
-            
+
             log.info("Whisper recognized: '%s' (confidence=%.2f, model=%s)",
                     text, confidence, self._current_model_name)
-            
+
             return TranscriptionResult(
                 text=text,
                 confidence=confidence,
                 model_used=self._current_model_name,
                 was_fallback=False
             )
-            
+
         except Exception as e:
             log.error("Transcription error: %s", e)
             return None
@@ -611,17 +612,17 @@ def create_stt_engine(engine_type: str = None) -> STTEngine:
     if engine_type == "whisper":
         stt_config = config.get("stt", {})
         perf_config = config.get("performance", {})
-        
+
         # Get performance mode from config
         perf_mode_str = perf_config.get("mode", "balanced")
         auto_switch = perf_config.get("auto_switch", False)
-        
+
         try:
             perf_mode = PerformanceMode(perf_mode_str)
         except ValueError:
             log.warning("Invalid performance mode '%s', using balanced", perf_mode_str)
             perf_mode = PerformanceMode.BALANCED
-        
+
         # "balanced" follows whisper_model; the other modes pick their own model.
         if perf_mode is PerformanceMode.BALANCED:
             perf_mode = None
@@ -633,6 +634,7 @@ def create_stt_engine(engine_type: str = None) -> STTEngine:
             auto_switch=auto_switch,
             min_confidence=stt_config.get("confidence_threshold", 0.45),
             language=stt_config.get("language", "en"),
+            vocabulary=", ".join(stt_config.get("vocabulary", [])),
         )
     elif engine_type == "vosk":
         stt_config = config.get("stt", {})

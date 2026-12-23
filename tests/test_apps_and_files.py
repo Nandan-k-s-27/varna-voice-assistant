@@ -4,10 +4,10 @@ import sys
 import time
 
 import app_manager
-import main
 import monitor
 from app_manager import AppManager
 from executor import Executor, _build_robust_launch
+from file_search import find_files
 
 
 def test_launch_fallback_keeps_arguments():
@@ -78,7 +78,7 @@ def test_file_search(tmp_path):
     os.utime(tmp_path / "report.txt", (old, old))
 
     def names(query):
-        return sorted(os.path.basename(p) for p in main._find_files(query, folders=[tmp_path]))
+        return sorted(os.path.basename(p) for p in find_files(query, folders=[tmp_path]))
 
     assert names("bob's report") == ["Bob's report.pdf"]
     assert names("report pdf") == ["Bob's report.pdf"]

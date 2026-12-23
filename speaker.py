@@ -41,9 +41,7 @@ class Speaker:
         self.voice_index = config.get("voice_index", 1) if voice_index is None else voice_index
 
         self._queue: queue.Queue = queue.Queue()
-        self._interrupt = threading.Event()
         self._stop = threading.Event()
-        self._speaking = False
         self._thread = threading.Thread(target=self._worker, daemon=True, name="TTS")
         self._thread.start()
 
@@ -66,7 +64,6 @@ class Speaker:
                     text, done = self._queue.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                self._speaking = True
                 try:
                     if voice is None:
                         voice = self._create_voice()
@@ -75,19 +72,17 @@ class Speaker:
                     log.warning("Could not speak (no audio output?): %s", exc)
                     voice = None  # retry with a fresh voice next time
                 finally:
-                    self._speaking = False
                     done.set()
         finally:
             voice = None
             pythoncom.CoUninitialize()
 
     def _speak(self, voice, text: str) -> None:
-        self._interrupt.clear()
         voice.Speak(text, _ASYNC | _NOT_XML)
         for _ in range(_MAX_SECONDS * 20):
             if voice.WaitUntilDone(50):
                 return
-            if self._interrupt.is_set() or self._stop.is_set():
+            if self._stop.is_set():
                 break
         voice.Speak("", _ASYNC | _PURGE)
 
@@ -101,11 +96,6 @@ class Speaker:
         # The timeout keeps a stuck audio driver from freezing the assistant.
         if not done.wait(timeout=_MAX_SECONDS + 5):
             log.error("Speech timed out.")
-
-    def say_async(self, text: str) -> None:
-        """Queue the text and return immediately."""
-        if text:
-            self._enqueue(text)
 
     def _enqueue(self, text: str) -> threading.Event:
         done = threading.Event()
@@ -125,17 +115,6 @@ class Speaker:
                 return count
             done.set()
             count += 1
-
-    def interrupt(self) -> bool:
-        """Stop talking right away."""
-        if not self._speaking:
-            return False
-        self.clear_queue()
-        self._interrupt.set()
-        return True
-
-    def is_speaking(self) -> bool:
-        return self._speaking or not self._queue.empty()
 
     def greet(self) -> None:
         self.say("VARNA online. How can I help you?")

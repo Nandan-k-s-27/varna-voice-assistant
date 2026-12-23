@@ -9,7 +9,6 @@ PyGetWindow>=0.0.9
 PyAutoGUI>=0.9.54
 psutil>=5.9.0
 pywin32>=306
-rapidfuzz>=3.0.0
 
 # Optional: Vosk instead of Whisper ("engine": "vosk" in config.json)
 # vosk>=0.3.45

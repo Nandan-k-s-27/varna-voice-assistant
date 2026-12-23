@@ -21,6 +21,28 @@ def strip_edges(text: str) -> str:
     return _EDGE_PUNCT.sub("", text.lower().strip())
 
 
+# How Whisper spells "Varna" when it is said at the start of a command.
+_WAKE_MISHEARD = ("verna", "varana", "varuna", "warna", "barna", "vanna", "arna")
+
+
+def split_wake_word(text: str, wake_words=("varna",)) -> tuple[str, bool]:
+    """
+    Remove a leading "Varna" and tell whether there was one.
+
+    "hey varna, open notepad" -> ("open notepad", True)
+    "varna" -> ("", True)
+    """
+    names = {w.lower().split()[-1] for w in wake_words if w.strip()} | set(_WAKE_MISHEARD)
+    match = re.match(rf"^(hey|hi|hello|ok|okay)?[\s,]*\b(?:{'|'.join(map(re.escape, sorted(names)))})\b[\s.,!?:]*",
+                     text.strip(), re.IGNORECASE)
+    if not match:
+        return text, False
+    rest = text.strip()[match.end():]
+    if not rest and match.group(1) in ("hi", "hello"):
+        return match.group(1), True  # a greeting, which gets an answer
+    return rest, True
+
+
 def collapse_repeats(text: str) -> str:
     """
     Collapse a transcript that is one phrase repeated back to back.

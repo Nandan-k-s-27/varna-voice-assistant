@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/VARNA-v2.5.0-e94560?style=for-the-badge&logo=windows&logoColor=white" alt="VARNA v2.5.0"/>
+  <img src="https://img.shields.io/badge/VARNA-v2.6.0-e94560?style=for-the-badge&logo=windows&logoColor=white" alt="VARNA v2.6.0"/>
   <img src="https://img.shields.io/badge/Python-3.10+-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows"/>
   <img src="https://img.shields.io/badge/Offline-100%25-28a745?style=for-the-badge" alt="Offline"/>
@@ -109,6 +109,8 @@ It uses **OpenAI Whisper** for accurate speech-to-text, a **layered NLP pipeline
 
 ### Reliability
 - **Single instance** — a second VARNA refuses to start, so a command never runs twice
+- **Wake word (optional)** — "Varna, open Notepad"; set `"require_wake_word": true` under `"listener"` to ignore everything else
+- **Pause** — right-click the sunflower or say "pause listening"; the microphone is off while paused
 - **Noise filtering** — unclear audio and phrases Whisper invents from silence are ignored
 - **Microphone recovery** — reconnects after the microphone was unplugged
 - **CPU-aware** — switches to the `tiny` model under load, if it is installed
@@ -218,16 +220,14 @@ Set `"allow_cloud_fallback": true` under `"stt"` only if you want Google to tran
 
 ```json
 {
-    "version": "2.5.0",
+    "version": "2.6.0",
     "stt": {
         "engine": "whisper",
         "whisper_model": "base",
         "language": "en"
     },
-    "nlp": {
-        "fuzzy_threshold": 0.65,
-        "semantic_threshold": 0.65,
-        "phonetic_enabled": true
+    "listener": {
+        "require_wake_word": false
     },
     "tts": {
         "rate": 190,
@@ -263,12 +263,19 @@ Set `"allow_cloud_fallback": true` under `"stt"` only if you want Google to tran
 
 ```
 varna-voice-assistant/
-├── main.py                  # Entry point — listening loop & command handlers
+├── main.py                  # Entry point — startup and listening loop
+├── assistant.py             # Decides what to do with a phrase, confirmations
+├── actions.py               # Carries out commands (windows, keys, files)
+├── conversation.py          # Time, date, battery, greetings
+├── dictation.py             # Spoken punctuation
+├── file_search.py           # Finds files by name, type and age
+├── key_commands.py          # Spoken phrases and the keys they press
+├── services.py              # Components shared by the commands
 ├── listener.py              # Microphone capture + STT transcription
-├── parser.py                # 21-step command matching pipeline
+├── parser.py                # Command matching pipeline
 ├── executor.py              # Safe PowerShell command execution
 ├── speaker.py               # Text-to-speech (Windows SAPI) on its own thread
-├── context.py               # Session state machine + command history
+├── context.py               # Last app, browser and project
 ├── monitor.py               # Background process memory monitoring
 ├── macros.py                # User-defined macro manager
 ├── tray.py                  # System tray icon + floating overlay
@@ -281,30 +288,19 @@ varna-voice-assistant/
 ├── version.py               # Version number
 ├── command_safety.py        # 4-gate safety architecture
 ├── debug_varna.py           # Standalone diagnostic tool
-├── test_safety.py           # Safety architecture checks
 ├── tests/                   # Test suite (pytest)
 ├── build.py, varna.spec, installer.iss  # Packaging
 ├── config.json              # Centralized configuration
 ├── commands.json            # Whitelisted command definitions
 ├── requirements.txt         # Python dependencies
-├── nlp/                     # Enhanced NLP package
-│   ├── __init__.py          # NLP API + layered matching orchestration
-│   ├── normalizer.py        # Filler removal, accent correction
-│   ├── fuzzy_matcher.py     # Fuzzy + phonetic string matching
-│   ├── semantic_matcher.py  # ML-based semantic similarity
-│   ├── grammar_matcher.py   # Template-based grammar patterns
-│   ├── scoring_engine.py    # Weighted composite scoring
-│   ├── intent_router.py     # Intent pre-classification
-│   └── user_adaptation.py   # User preference learning
+├── nlp/                     # Text clean-up
+│   └── normalizer.py        # Filler removal, accent correction
 └── utils/                   # Utility modules
     ├── __init__.py
     ├── config.py            # Configuration loading
     ├── logger.py            # Centralized logging
-    ├── paths.py             # File locations
-    └── timing.py            # Performance timing utilities
+    └── paths.py             # File locations
 ```
-
-`command_sandbox.py`, `confidence_response.py`, `smart_recovery.py`, `system_optimizer.py`, `threaded_executor.py`, `prewarmer.py`, `usage_analytics.py` and the semantic, grammar, scoring, intent-router and adaptation modules in `nlp/` are experiments that the app does not use yet.
 
 ---
 
@@ -313,6 +309,7 @@ varna-voice-assistant/
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest                 # tests, no microphone needed
+ruff check .                     # lint
 python build.py                  # dist/VARNA/VARNA.exe
 python build.py --installer      # installer and ZIP, needs Inno Setup 6
 ```
@@ -351,6 +348,7 @@ This checks:
 
 | Version | Highlights |
 |---------|-----------|
+| **v2.6.0** | Optional wake word, pause listening, suggestions, better recognition in noise, working scrolling |
 | **v2.5.0** | Fixes commands running twice, confirmation for every risky command, offline speech model included. See [CHANGELOG](CHANGELOG.md) |
 | **v2.3** | Code cleanup, version unification, bug fixes, documentation overhaul |
 | **v2.2** | Adaptive Intelligence — hybrid STT, command learning, intent routing, threaded execution, smart recovery, sandboxing, interruptible TTS, analytics |
@@ -391,6 +389,6 @@ This project is licensed under the **MIT License** — see the [LICENSE](LICENSE
 ---
 
 <p align="center">
-  <b>🌻 VARNA v2.5.0</b> — Your voice, your control, your privacy.<br/>
+  <b>🌻 VARNA v2.6.0</b> — Your voice, your control, your privacy.<br/>
   <i>No cloud. No subscriptions. No data collection. Just you and your PC.</i>
 </p>

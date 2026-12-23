@@ -1,5 +1,5 @@
 {
-    "version": "2.5.0",
+    "version": "2.6.0",
     "stt": {
         "engine": "whisper",
         "whisper_model": "base",
@@ -7,80 +7,37 @@
         "language": "en",
         "compute_type": "int8",
         "confidence_threshold": 0.45,
-        "fallback_model": "base",
-        "enable_hybrid_fallback": true,
-        "allow_cloud_fallback": false
+        "allow_cloud_fallback": false,
+        "vocabulary": [
+            "Varna",
+            "open Notepad",
+            "minimize",
+            "maximize",
+            "WhatsApp",
+            "Chrome",
+            "VS Code",
+            "scroll down",
+            "type",
+            "close"
+        ]
     },
     "tts": {
         "rate": 190,
         "volume": 1.0,
-        "voice_index": 1,
-        "interruptible": true
-    },
-    "nlp": {
-        "fuzzy_threshold": 0.65,
-        "semantic_threshold": 0.65,
-        "phonetic_enabled": true,
-        "use_semantic_fallback": false,
-        "use_grammar_patterns": true,
-        "min_confidence": 0.50,
-        "use_intent_routing": true,
-        "skip_semantic_for_obvious": true
-    },
-    "confidence_response": {
-        "immediate_threshold": 0.90,
-        "confirmed_threshold": 0.70,
-        "ask_threshold": 0.50,
-        "enable_suggestions": true
+        "voice_index": 1
     },
     "listener": {
         "energy_threshold": 300,
         "pause_threshold": 0.8,
         "timeout": 7,
         "phrase_time_limit": 12,
-        "calibration_duration": 1.5
+        "require_wake_word": false
     },
     "performance": {
         "mode": "balanced",
-        "auto_switch": true,
-        "cpu_threshold_high": 70,
-        "cpu_threshold_low": 50,
-        "cache_parse_results": true,
-        "parse_cache_size": 100,
-        "lazy_load_models": true,
-        "preload_common_apps": true,
-        "prewarm_on_startup": false
-    },
-    "execution": {
-        "threaded": true,
-        "max_workers": 2,
-        "parallel_tts_prep": true
-    },
-    "security": {
-        "sandbox_enabled": true,
-        "require_confirmation_dangerous": true,
-        "block_remote_commands": true
-    },
-    "adaptation": {
-        "learn_pronunciations": true,
-        "learn_app_preferences": true,
-        "corrections_threshold": 2
-    },
-    "analytics": {
-        "enabled": true,
-        "track_usage_patterns": true,
-        "session_file": "logs/analytics.json"
-    },
-    "recovery": {
-        "auto_rescan_apps": true,
-        "suggest_alternatives": true,
-        "max_suggestions": 3
+        "auto_switch": true
     },
     "wake_words": [
-        "hey varna",
-        "hi varna",
-        "hello varna",
-        "ok varna",
         "varna"
     ],
     "logging": {

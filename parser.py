@@ -31,10 +31,12 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote_plus
+
+from command_safety import IntentCategory, get_safety_engine
+from key_commands import SPOKEN_KEYS
+from nlp import TextNormalizer
 from utils.logger import get_logger
 from utils.paths import resource_path
-from nlp import TextNormalizer
-from command_safety import get_safety_engine, CommandSafetyEngine, IntentCategory
 
 log = get_logger(__name__)
 
@@ -52,6 +54,11 @@ _DESTRUCTIVE_KEYS = frozenset({"permanent_delete", "close_all_tabs"})
 _FORCE_STOP = re.compile(r"^Stop-Process -Name ([\w.\-]+) -Force -ErrorAction SilentlyContinue$")
 _CLOSE_PHRASE = re.compile(r"^(?:close|quit|kill|stop|exit|shut)\s+(.+)$")
 
+_LITTLE = re.compile(r"little|bit|slight|slow|small")
+_HOW_MUCH = r"(?:a\s+)?(?:little(?:\s+bit)?|bit|slightly|slow(?:ly)?|small|lots?|way|much|fast|big|more)"
+_SCROLL_AMOUNT = re.compile(
+    rf"^scroll\s+(?:(?P<before>{_HOW_MUCH})\s+)?(?P<direction>up|down)(?:\s+(?P<after>{_HOW_MUCH}))?$")
+
 # Instantiate the NLP normalizer and safety engine
 _nlp = TextNormalizer()
 _safety = get_safety_engine()
@@ -65,14 +72,11 @@ class ParseResult:
     commands: list[str] = field(default_factory=list)
     is_chain: bool = False
     needs_confirmation: bool = False
-    is_scheduler: bool = False
     is_monitor: bool = False
     monitor_action: str | None = None
     monitor_process: str | None = None
-    is_context: bool = False
     is_info: bool = False
     info_text: str | None = None
-    # v1.3
     is_clipboard: bool = False
     is_file_search: bool = False
     file_search_query: str | None = None
@@ -82,7 +86,6 @@ class ParseResult:
     macro_action: str | None = None
     macro_name: str | None = None
     macro_steps: list[str] = field(default_factory=list)
-    # v1.4
     is_window: bool = False                # window control command
     window_action: str | None = None       # "smart_open" | "minimize" | "maximize" | "restore" | "switch" | "show_desktop" | "open_new"
     window_target: str | None = None       # app name
@@ -93,7 +96,6 @@ class ParseResult:
     tab_action: str | None = None          # "close" | "new" | "next" | "prev" | "reopen"
     is_in_tab_search: bool = False         # search in current tab
     search_query: str | None = None        # query for in-tab search
-    # v1.5
     is_app_scan: bool = False              # scan / refresh / list installed apps
     app_scan_action: str | None = None     # "scan" | "list"
     is_dynamic_close: bool = False         # close any app via psutil
@@ -101,10 +103,8 @@ class ParseResult:
     close_process: str | None = None       # its process name, if known
     is_key_press: bool = False             # press a keyboard key
     key_name: str | None = None            # "enter" | "escape" | "tab" | "backspace" | "delete"
-    # v2.3 fix
     is_volume: bool = False                # native volume control
     volume_action: str | None = None       # "up" | "down" | "mute"
-    # v1.5 polish
     is_selection: bool = False             # text selection command
     selection_action: str | None = None    # "select_word_name" | "select_line" | "select_word" | "select_next" | "go_to_line"
     selection_target: str | None = None    # word name or line number
@@ -126,12 +126,9 @@ class ParseResult:
     whatsapp_action: str | None = None    # "open_chat" | "search_contact" | "new_chat"
     whatsapp_target: str | None = None    # chat number or contact name
     chat_number: int = 1                  # which chat (1-based)
-    # v1.6 context
     is_repeat: bool = False               # repeat last command
     is_diagnostics: bool = False          # system self-test
-    # v2.0
     is_voice_reply: bool = False          # command whose PS output should be spoken aloud
-    # v2.0 safety
     match_confidence: float = 1.0         # how confident the match is (0.0-1.0)
     match_method: str = "exact"           # "exact" | "fuzzy" | "phonetic" | "intent"
     safety_blocked: bool = False          # blocked by safety engine
@@ -149,7 +146,7 @@ class Parser:
 
     def __init__(self, commands_path: Path = _COMMANDS_FILE):
         try:
-            with open(commands_path, "r", encoding="utf-8") as fh:
+            with open(commands_path, encoding="utf-8") as fh:
                 data = json.load(fh)
 
             self.static: dict[str, str] = data.get("static", {})
@@ -183,8 +180,7 @@ class Parser:
             log.error("Command file error: %s", exc)
             self._init_empty()
 
-        # v3.2 optimization: Build key_map once instead of on every parse() call
-        self._key_map = self._build_key_map()
+        self._key_map = SPOKEN_KEYS
 
     def _init_empty(self):
         for attr in ("static", "parameterized", "chains", "developer",
@@ -193,282 +189,8 @@ class Parser:
                       "window_cmds", "tab_cmds"):
             setattr(self, attr, {})
         self.dangerous = []
-        self._key_map = {}
 
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _build_key_map() -> dict[str, str]:
-        """Build the key press command map once at init time (v3.2 optimization)."""
-        return {
-            # Enter / Submit
-            "press enter": "enter", "hit enter": "enter", "send it": "enter",
-            "send this": "enter", "send message": "enter", "search now": "enter",
-            "submit": "enter", "enter": "enter", "press return": "enter",
-            # Escape
-            "press escape": "escape", "cancel": "escape", "escape": "escape",
-            "press esc": "escape", "esc": "escape",
-            # Backspace / Delete
-            "press backspace": "backspace", "undo typing": "backspace",
-            "backspace": "backspace", "erase": "backspace",
-            "press delete": "delete", "delete": "delete",
-            "delete this": "delete", "delete that": "delete",
-            "delete selected": "delete", "remove this": "delete",
-            "remove that": "delete", "remove selected": "delete",
-            # Tab key
-            "press tab key": "tab", "press tab": "tab",
-            # Select All
-            "select all": "select_all", "select all text": "select_all",
-            "select everything": "select_all", "highlight all": "select_all",
-            "mark all": "select_all",
-            "copy all": "copy_all", "copy everything": "copy_all",
-            "select all and copy": "copy_all", "select and copy all": "copy_all",
-            # Undo / Redo
-            "undo": "undo", "undo that": "undo", "undo this": "undo",
-            "undo last": "undo", "take it back": "undo", "revert": "undo",
-            "revert that": "undo",
-            "redo": "redo", "redo that": "redo", "redo this": "redo",
-            "redo last": "redo", "do again": "redo",
-            # Copy / Paste / Cut
-            "copy": "copy", "copy this": "copy", "copy that": "copy",
-            "copy it": "copy", "copy text": "copy", "copy selection": "copy",
-            "copy selected": "copy", "copy selected text": "copy",
-            "paste": "paste", "paste it": "paste", "paste here": "paste",
-            "paste that": "paste", "paste text": "paste", "paste now": "paste",
-            "paste content": "paste", "paste from clipboard": "paste",
-            "paste clipboard": "paste", "clipboard paste": "paste",
-            "paste copied": "paste", "paste copied text": "paste",
-            "paste what i copied": "paste", "paste my clipboard": "paste",
-            "cut": "cut", "cut this": "cut", "cut that": "cut",
-            "cut it": "cut", "cut text": "cut", "cut selection": "cut",
-            "cut selected": "cut", "cut selected text": "cut",
-            # Space
-            "press space": "space", "space": "space",
-            # Arrow keys
-            "press up": "up", "press down": "down",
-            "press left": "left", "press right": "right",
-            "arrow up": "up", "arrow down": "down",
-            "arrow left": "left", "arrow right": "right",
-            "move up": "up", "move down": "down",
-            "move left": "left", "move right": "right",
-            # Home / End
-            "press home": "home", "press end": "end",
-            "home": "home", "end": "end",
-            "go to start": "home", "go to end": "end",
-            "beginning": "home", "ending": "end",
-            # Save
-            "save": "save", "save this": "save", "save file": "save",
-            "save it": "save", "save document": "save", "save now": "save",
-            # Find / Search in page
-            "find": "find", "find text": "find",
-            "search in page": "find", "find in page": "find",
-            "control f": "find", "ctrl f": "find",
-            # Print
-            "print": "print", "print this": "print",
-            "print page": "print", "print document": "print",
-            # New
-            "new file": "new", "new document": "new",
-            # Zoom
-            "zoom in": "zoom_in", "zoom out": "zoom_out",
-            "make bigger": "zoom_in", "make smaller": "zoom_out",
-            "zoom reset": "zoom_reset", "reset zoom": "zoom_reset",
-            "actual size": "zoom_reset", "normal zoom": "zoom_reset",
-            # Full screen
-            "full screen": "fullscreen", "fullscreen": "fullscreen",
-            "go full screen": "fullscreen", "enter full screen": "fullscreen",
-            "exit full screen": "escape", "exit fullscreen": "escape",
-            # Bold / Italic / Underline
-            "bold": "bold", "make bold": "bold", "bold text": "bold",
-            "italic": "italic", "make italic": "italic", "italic text": "italic",
-            "underline": "underline", "make underline": "underline",
-            # Alt+Tab / Window switching
-            "switch window": "alt_tab", "alt tab": "alt_tab",
-            "next window": "alt_tab", "switch app": "alt_tab",
-            # Task Manager
-            "task manager": "task_manager", "open task manager": "task_manager",
-            # Snap windows (Win+Arrow)
-            "snap left": "snap_left", "snap window left": "snap_left",
-            "move window left": "snap_left", "half screen left": "snap_left",
-            "left half": "snap_left", "put it on the left": "snap_left",
-            "snap right": "snap_right", "snap window right": "snap_right",
-            "move window right": "snap_right", "half screen right": "snap_right",
-            "right half": "snap_right", "put it on the right": "snap_right",
-            # Show desktop (Win+D)
-            "show desktop": "show_desktop", "desktop": "show_desktop",
-            "hide all": "show_desktop", "minimize everything": "show_desktop",
-            # Windows screenshot (Win+Shift+S)
-            "screen snip": "win_screenshot", "snip screen": "win_screenshot",
-            "screenshot area": "win_screenshot", "capture area": "win_screenshot",
-            "snip it": "win_screenshot", "screen clip": "win_screenshot",
-            # Lock PC (Win+L)
-            "lock": "lock_pc", "lock pc": "lock_pc",
-            "lock computer": "lock_pc", "lock screen": "lock_pc",
-            # Emoji picker (Win+.)
-            "emoji": "emoji_picker", "open emoji": "emoji_picker",
-            "emoji picker": "emoji_picker", "insert emoji": "emoji_picker",
-            "emojis": "emoji_picker",
-            # File explorer (Win+E)
-            "open explorer": "open_explorer", "file explorer": "open_explorer",
-            # Settings (Win+I)
-            "open settings": "open_settings", "settings": "open_settings",
-            # Run dialog (Win+R)
-            "run dialog": "run_dialog", "open run": "run_dialog",
-            "run command": "run_dialog", "run box": "run_dialog",
-            # Notification center (Win+N)
-            "notifications": "notification_center", "show notifications": "notification_center",
-            "notification center": "notification_center",
-            # Close window (Alt+F4)
-            "close window": "close_window", "close this window": "close_window",
-            "alt f4": "close_window", "force close": "close_window",
-            # Rename (F2)
-            "rename": "rename", "rename this": "rename", "rename file": "rename",
-            # Address bar (Alt+D or F6)
-            "address bar": "address_bar", "go to address bar": "address_bar",
-            "url bar": "address_bar", "type url": "address_bar",
-            # Refresh (F5)
-            "refresh": "refresh", "reload": "refresh",
-            "refresh page": "refresh", "reload page": "refresh",
-            # Page up / Page down
-            "page up": "pageup", "page down": "pagedown",
-            # ============ BROWSER NAVIGATION (v3.1) ============
-            "focus address bar": "focus_address_bar", "go to url": "focus_address_bar",
-            "type in address bar": "focus_address_bar", "url": "focus_address_bar",
-            "go back": "go_back", "back page": "go_back",
-            "navigate back": "go_back",
-            "previous page": "go_back", "go to previous page": "go_back",
-            "back": "go_back", "go previous": "go_back",
-            "go forward": "go_forward", "forward page": "go_forward",
-            "navigate forward": "go_forward",
-            "next page": "go_forward", "go to next page": "go_forward",
-            "forward": "go_forward", "go next": "go_forward",
-            "hard refresh": "hard_refresh", "force refresh": "hard_refresh",
-            "hard reload": "hard_refresh", "clear cache refresh": "hard_refresh",
-            "open history": "open_history", "show history": "open_history",
-            "browser history": "open_history", "history page": "open_history",
-            "open downloads page": "open_downloads", "show downloads": "open_downloads",
-            "download list": "open_downloads",
-            "developer tools": "dev_tools", "dev tools": "dev_tools",
-            "open dev tools": "dev_tools", "inspect element": "dev_tools",
-            "inspect": "dev_tools", "open console": "dev_tools",
-            "browser console": "dev_tools", "f12": "dev_tools",
-            "close tab": "close_tab", "close this tab": "close_tab",
-            "new tab": "new_tab", "open new tab": "new_tab",
-            "reopen tab": "reopen_tab", "reopen closed tab": "reopen_tab",
-            "open last closed tab": "reopen_tab", "restore tab": "reopen_tab",
-            "next tab": "next_tab", "switch to next tab": "next_tab",
-            "previous tab": "prev_tab", "switch to previous tab": "prev_tab",
-            "last tab": "prev_tab", "prev tab": "prev_tab",
-            "bookmark": "bookmark", "bookmark this": "bookmark",
-            "add bookmark": "bookmark", "save bookmark": "bookmark",
-            "open bookmarks": "open_bookmarks", "show bookmarks": "open_bookmarks",
-            "bookmarks": "open_bookmarks",
-            "incognito": "incognito", "private window": "incognito",
-            "open incognito": "incognito", "private browsing": "incognito",
-            "view source": "view_source", "page source": "view_source",
-            "show source code": "view_source",
-            "search bar": "search_bar", "focus search": "search_bar",
-            "stop loading": "escape", "stop page": "escape",
-            "stop": "escape", "cancel loading": "escape",
-            "save page": "save", "save this page": "save",
-            "print page": "print", "print this page": "print",
-            # ============ TEXT NAVIGATION (v3.1) ============
-            "next word": "next_word", "jump next word": "next_word",
-            "move to next word": "next_word", "word right": "next_word",
-            "previous word": "prev_word", "jump previous word": "prev_word",
-            "move to previous word": "prev_word", "word left": "prev_word",
-            "jump back word": "prev_word",
-            "select next word": "select_next_word", "highlight next word": "select_next_word",
-            "select previous word": "select_prev_word", "highlight previous word": "select_prev_word",
-            "delete word": "delete_word", "delete last word": "delete_word",
-            "erase word": "delete_word", "remove word": "delete_word",
-            "delete next word": "delete_next_word", "erase next word": "delete_next_word",
-            "start of line": "home", "beginning of line": "home",
-            "end of line": "end", "line end": "end",
-            "go to top": "go_top", "top of document": "go_top",
-            "beginning of document": "go_top", "start of document": "go_top",
-            "jump to top": "go_top", "document start": "go_top",
-            "go to bottom": "go_bottom", "bottom of document": "go_bottom",
-            "end of document": "go_bottom", "jump to bottom": "go_bottom",
-            "document end": "go_bottom",
-            "select this line": "select_line", "highlight line": "select_line",
-            "select to start": "select_to_start", "select to beginning": "select_to_start",
-            "select to end": "select_to_end", "select to line end": "select_to_end",
-            "select to top": "select_to_top", "select all above": "select_to_top",
-            "select to bottom": "select_to_bottom", "select all below": "select_to_bottom",
-            "move line up": "move_line_up", "shift line up": "move_line_up",
-            "move line down": "move_line_down", "shift line down": "move_line_down",
-            "duplicate line": "duplicate_line", "copy line down": "duplicate_line",
-            "delete line": "delete_line", "remove line": "delete_line",
-            "erase line": "delete_line",
-            "go to line": "go_to_line_dialog", "jump to line": "go_to_line_dialog",
-            "comment": "toggle_comment", "toggle comment": "toggle_comment",
-            "comment line": "toggle_comment", "uncomment": "toggle_comment",
-            "indent": "indent", "tab in": "indent",
-            "outdent": "outdent", "shift tab": "outdent", "unindent": "outdent",
-            # ============ FILE EXPLORER (v3.1) ============
-            "new folder": "new_folder", "create folder": "new_folder",
-            "create new folder": "new_folder", "make folder": "new_folder",
-            "properties": "properties", "file properties": "properties",
-            "show properties": "properties", "details": "properties",
-            "permanent delete": "permanent_delete", "permanently delete": "permanent_delete",
-            "shift delete": "permanent_delete", "force delete": "permanent_delete",
-            "select all files": "select_all",
-            "preview pane": "preview_pane", "toggle preview": "preview_pane",
-            "navigation pane": "nav_pane",
-            "go back folder": "go_back", "previous folder": "go_back",
-            "go up folder": "go_up_folder", "parent folder": "go_up_folder",
-            "up one folder": "go_up_folder", "folder up": "go_up_folder",
-            "go up": "go_up_folder", "up folder": "go_up_folder",
-            "parent directory": "go_up_folder",
-            "go forward folder": "go_forward", "next folder": "go_forward",
-            # ============ SYSTEM / GLOBAL (v3.1) ============
-            "screenshot": "print_screen", "print screen": "print_screen",
-            "take screenshot": "print_screen", "capture screen": "print_screen",
-            "screenshot window": "alt_print_screen", "capture window": "alt_print_screen",
-            "windows search": "win_search", "search windows": "win_search",
-            "search start menu": "win_search",
-            "action center": "action_center", "quick settings": "action_center",
-            "new desktop": "new_virtual_desktop", "new virtual desktop": "new_virtual_desktop",
-            "next desktop": "next_virtual_desktop", "previous desktop": "prev_virtual_desktop",
-            "close desktop": "close_virtual_desktop", "close virtual desktop": "close_virtual_desktop",
-            "task view": "task_view", "show all windows": "task_view",
-            "show open windows": "task_view",
-            "dictation": "dictation", "start dictation": "dictation",
-            "windows dictation": "dictation",
-            # ============ RESULT NAVIGATION (v3.1) ============
-            "next link": "next_link", "tab forward": "next_link",
-            "next result": "next_link", "next item": "next_link",
-            "click links": "next_link", "click the links": "next_link",
-            "browse links": "next_link", "show links": "next_link",
-            "navigate links": "next_link", "tab through links": "next_link",
-            "go through links": "next_link", "cycle links": "next_link",
-            "previous link": "prev_link", "tab backward": "prev_link",
-            "previous result": "prev_link", "previous item": "prev_link",
-            "open this": "enter", "click this": "enter",
-            "open link": "enter", "click link": "enter",
-            "click it": "enter", "click that": "enter",
-            "open it": "enter", "open that": "enter",
-            "select this": "enter", "confirm": "enter",
-            "next field": "next_link", "previous field": "prev_link",
-            # ============ MEDIA CONTROLS (v3.2) ============
-            "play pause": "play_pause", "pause play": "play_pause",
-            "toggle play": "play_pause", "play or pause": "play_pause",
-            "next track": "next_track", "skip track": "next_track",
-            "skip song": "next_track", "next song": "next_track",
-            "previous track": "prev_track", "prev song": "prev_track",
-            "previous song": "prev_track", "last song": "prev_track",
-            # ============ ADDITIONAL SHORTCUTS (v3.2) ============
-            "replace": "replace", "find and replace": "replace",
-            "search and replace": "replace",
-            "go to file": "go_to_file", "quick open": "go_to_file",
-            "open file dialog": "go_to_file",
-            "command palette": "command_palette", "open command palette": "command_palette",
-            "toggle sidebar": "toggle_sidebar", "hide sidebar": "toggle_sidebar",
-            "show sidebar": "toggle_sidebar",
-            "toggle terminal": "toggle_terminal", "show terminal": "toggle_terminal",
-            "hide terminal": "toggle_terminal",
-            "close all tabs": "close_all_tabs",
-            "pin tab": "pin_tab", "pin this tab": "pin_tab",
-        }
 
     # ------------------------------------------------------------------ #
     def parse(self, text: str, context=None, macro_manager=None) -> ParseResult:
@@ -505,7 +227,7 @@ class Parser:
         if not text:
             return ParseResult()
 
-        # v1.4 — NLP preprocessing: clean filler words
+        # NLP preprocessing: clean filler words
         original = text.lower().strip()
 
         # The user's own macros win over built-in commands. Checked before the
@@ -519,7 +241,7 @@ class Parser:
         # IMPORTANT: Check typing BEFORE NLP cleaning to preserve user's text
         # "type the quick brown fox" must keep "the" — NLP would strip it
         # "type and send hello" → type + Enter,  "just type hello" → type only
-        just_type_match = re.match(r"^just\s+(?:type|write)\s+(.+)$", original)
+        just_type_match = re.match(r"^just\s+(?:type|write)[\s,:]+(.+)$", original)
         if just_type_match:
             content = just_type_match.group(1).strip()
             if content:
@@ -528,7 +250,7 @@ class Parser:
                                    is_typing=True, typing_text=content,
                                    typing_press_enter=False)
 
-        typing_match = re.match(r"^(?:type|write|send|ask)\s+(?:and\s+(?:send|enter)\s+)?(.+)$", original)
+        typing_match = re.match(r"^(?:type|write|send|ask)[\s,:]+(?:and\s+(?:send|enter)\s+)?(.+)$", original)
         if typing_match:
             content = typing_match.group(1).strip()
             if content:
@@ -550,7 +272,7 @@ class Parser:
 
         # 0.1 Repeat / do it again
         if text in ("repeat", "do it again", "do that again", "say that again",
-                    "again", "one more time", "repeat that", "repeat command"):
+                    "repeat it", "again", "one more time", "repeat that", "repeat command"):
             return ParseResult(matched_key=text, is_repeat=True)
 
         # 0.2 Close/minimize/maximize THIS (active foreground window)
@@ -577,7 +299,7 @@ class Parser:
             resolved = context.resolve_pronoun(text)
             if resolved:
                 mk, ps = resolved
-                return ParseResult(matched_key=mk, commands=[ps], is_context=True,
+                return ParseResult(matched_key=mk, commands=[ps],
                                    needs_confirmation=mk in self.dangerous)
             return ParseResult(matched_key=text, is_info=True,
                                info_text="I don't have enough context. Try being more specific.")
@@ -593,7 +315,7 @@ class Parser:
         def _is_voice_reply(ps_cmd: str) -> bool:
             return any(p.lower() in ps_cmd.lower() for p in _VOICE_REPLY_PATTERNS)
 
-        # 1.5. Volume commands — handle natively (v2.3 fix)
+        # 1.5. Volume commands — handle natively
         _vol_result = self._match_volume(text)
         if _vol_result:
             return _vol_result
@@ -605,7 +327,7 @@ class Parser:
 
         # 2. Exact match — static
         if text in self.static:
-            # v1.4: route "open X" through window intelligence
+            # route "open X" through window intelligence
             result = self._try_smart_open(text)
             if result:
                 return result
@@ -628,7 +350,7 @@ class Parser:
                                needs_confirmation=text in self.dangerous,
                                is_voice_reply=_is_voice_reply(ps_cmd))
 
-        # 5. Clipboard READ-ONLY (v3.0 fix: copy/paste/cut removed, handled by key_map)
+        # 5. Clipboard READ-ONLY
         # Only intercept commands that READ or OPEN clipboard, NOT action commands
         _clipboard_read_cmds = {
             "read clipboard", "what did i copy", "what is in clipboard",
@@ -645,68 +367,64 @@ class Parser:
             return ParseResult(matched_key=text, is_clipboard_history=True,
                                clipboard_action="open")
 
-        # 5.5 App scan / list (v1.5)
+        # 5.5 App scan / list
         if text in ("scan apps", "refresh app list", "refresh apps", "rescan apps"):
             return ParseResult(matched_key=text, is_app_scan=True, app_scan_action="scan")
         if text in ("list installed apps", "list apps", "show installed apps", "what apps do i have"):
             return ParseResult(matched_key=text, is_app_scan=True, app_scan_action="list")
 
-        # 5.6 Key press commands (v3.0 expanded — handles copy/paste/cut/undo/redo etc.)
+        # 5.6 Key press commands
         if text in self._key_map:
             key = self._key_map[text]
             return ParseResult(matched_key=text, is_key_press=True, key_name=key)
 
-        # 6. Tab control (v1.4) — including numbered tabs
+        # 6. Tab control — including numbered tabs
         result = self._match_tab(text)
         if result.matched:
             return result
 
-        # 6.5 Text selection (v1.5 polish)
+        # 6.5 Text selection
         result = self._match_selection(text)
         if result.matched:
             return result
 
-        # 6.6 Scrolling (v1.5 polish)
+        # 6.6 Scrolling
         result = self._match_scroll(text)
         if result.matched:
             return result
 
-        # 6.7 Browser/Explorer navigation (v1.5 polish)
+        # 6.7 Browser/Explorer navigation
         result = self._match_navigation(text)
         if result.matched:
             return result
 
-        # 6.8 Open search result (v1.5 polish)
+        # 6.8 Open search result
         result = self._match_result_click(text)
         if result.matched:
             return result
 
-        # 6.9 Clipboard history (v1.5 polish)
+        # 6.9 Clipboard history
         result = self._match_clipboard_history(text)
         if result.matched:
             return result
 
-        # 6.10 WhatsApp navigation (v1.5)
+        # 6.10 WhatsApp navigation
         result = self._match_whatsapp(text)
         if result.matched:
             return result
 
-        # 7. Window commands (v1.4) — switch/minimize/maximize/restore/show desktop
+        # 7. Window commands — switch/minimize/maximize/restore/show desktop
         result = self._match_window(text)
         if result.matched:
             return result
 
-        # 7.5 Dynamic close (v1.5) — "close X" for any app
+        # 7.5 Dynamic close — "close X" for any app
         m = re.match(r"^close\s+(?:the\s+)?(.+)$", text)
         if m:
             target = m.group(1).strip()
-            # Skip if it's a known static command (e.g. "close tab")
-            if target not in ("tab", "this tab", "the tab", "current tab"):
-                # Check if it's in static commands first
-                if f"close {target}" not in self.static:
-                    return ParseResult(matched_key=f"close {target}",
-                                       is_dynamic_close=True, close_target=target)
-
+            if target not in ("tab", "this tab", "the tab", "current tab") and f"close {target}" not in self.static:
+                return ParseResult(matched_key=f"close {target}",
+                                   is_dynamic_close=True, close_target=target)
 
         # 8. Macro list/delete
         if text in self.macro_cmds:
@@ -725,12 +443,12 @@ class Parser:
         if result.matched:
             return result
 
-        # 12. File search (v1.3)
+        # 12. File search
         result = self._match_file_search(text)
         if result.matched:
             return result
 
-        # 13. Voice typing (v1.4) — "type hello world"
+        # 13. Voice typing — "type hello world"
         result = self._match_typing(text)
         if result.matched:
             return result
@@ -758,7 +476,7 @@ class Parser:
                 # Safety Gate: if the matched key is dangerous, verify input actually intended it
                 verdict = _safety.evaluate(text, key, 0.85, "substring")
                 if not verdict.allowed:
-                    log.warning("Safety blocked substring match: '%s' → '%s': %s", 
+                    log.warning("Safety blocked substring match: '%s' → '%s': %s",
                                text, key, verdict.blocked_reason)
                     continue  # Try next candidate, don't block entirely
                 result = self._try_smart_open(key)
@@ -774,7 +492,7 @@ class Parser:
                                    match_method="substring", match_confidence=0.85,
                                    voice_response=f"Did you mean '{key}'? Say confirm to proceed." if verdict.needs_confirmation else None)
 
-        # 18. v2.0 — Safety-Aware Fuzzy Match (replaces old aggressive fuzzy)
+        # 18. — Safety-Aware Fuzzy Match (replaces old aggressive fuzzy)
         all_keys = list(all_flat.keys()) + list(self.chains.keys())
         # Safety Gate 2: Remove dangerous commands from fuzzy candidates
         safe_keys = _safety.remove_dangerous_from_fuzzy(all_keys)
@@ -783,11 +501,11 @@ class Parser:
             filtered_keys = _safety.filter_keys_by_category(input_category, safe_keys)
         else:
             filtered_keys = safe_keys
-        
+
         # Get risk-based threshold instead of fixed 0.60
         threshold = _safety.get_threshold_for_category(input_category)
         threshold = max(threshold, 0.65)  # Never go below 65% for fuzzy
-        
+
         fuzzy = _nlp.fuzzy_match(text, filtered_keys, threshold=threshold)
         if fuzzy:
             # Calculate actual confidence
@@ -797,7 +515,7 @@ class Parser:
             # Safety evaluation on the fuzzy result
             verdict = _safety.evaluate(text, fuzzy, confidence, "fuzzy")
             if not verdict.allowed:
-                log.warning("Safety blocked fuzzy match: '%s' → '%s': %s", 
+                log.warning("Safety blocked fuzzy match: '%s' → '%s': %s",
                            text, fuzzy, verdict.blocked_reason)
                 # Don't execute, but tell user what happened
                 return ParseResult(
@@ -806,7 +524,7 @@ class Parser:
                     safety_reason=verdict.blocked_reason,
                     voice_response=f"I heard '{text}' but couldn't match it confidently. Please try again.",
                 )
-            
+
             if fuzzy in all_flat:
                 result = self._try_smart_open(fuzzy)
                 if result:
@@ -825,7 +543,7 @@ class Parser:
                 return ParseResult(matched_key=fuzzy, commands=steps, is_chain=True,
                                    match_method="fuzzy", match_confidence=confidence)
 
-        # 19. v1.4 — Intent-based fallback (NLP intent extraction)
+        # 19. — Intent-based fallback (NLP intent extraction)
         result = self._match_intent(text, context)
         if result.matched:
             return result
@@ -1061,7 +779,7 @@ class Parser:
     # ------------------------------------------------------------------ #
     def _match_scroll(self, text: str) -> ParseResult:
         """
-        Match scroll commands with sensitivity (v3.0 expanded):
+        Match scroll commands with sensitivity:
           "scroll down"           → normal (5)
           "scroll little down"    → small (2)
           "scroll a lot down"     → big (15)
@@ -1113,43 +831,12 @@ class Parser:
                                is_scroll=True, scroll_direction=direction,
                                scroll_amount=amount)
 
-        # Sensitivity-based scrolling
-        m = re.match(
-            r"^scroll\s+(?:(little|slightly|a little|a bit|bit|small)\s+)?(up|down)$",
-            text
-        )
+        # "scroll a little down", "scroll down a lot". The clean-up has removed "a".
+        m = _SCROLL_AMOUNT.match(text)
         if m:
-            modifier = m.group(1)
-            direction = m.group(2)
-            amount = 2 if modifier else 5
-            return ParseResult(matched_key=f"scroll {direction}",
-                               is_scroll=True, scroll_direction=direction,
-                               scroll_amount=amount)
-
-        m = re.match(
-            r"^scroll\s+(?:(a lot|way|much|fast|big|more|lots)\s+)?(up|down)$",
-            text
-        )
-        if m and m.group(1):
-            direction = m.group(2)
-            return ParseResult(matched_key=f"scroll {direction} a lot",
-                               is_scroll=True, scroll_direction=direction,
-                               scroll_amount=15)
-
-        # "scroll down a lot" / "scroll up a little" (modifier AFTER direction)
-        m = re.match(
-            r"^scroll\s+(up|down)\s+(a lot|a little|a bit|more|fast|slowly?)$",
-            text
-        )
-        if m:
-            direction = m.group(1)
-            modifier = m.group(2)
-            if modifier in ("a lot", "more", "fast"):
-                amount = 15
-            elif modifier in ("a little", "a bit", "slow", "slowly"):
-                amount = 2
-            else:
-                amount = 5
+            direction = m.group("direction")
+            words = f"{m.group('before') or ''} {m.group('after') or ''}"
+            amount = 2 if _LITTLE.search(words) else 15
             return ParseResult(matched_key=f"scroll {direction}",
                                is_scroll=True, scroll_direction=direction,
                                scroll_amount=amount)
@@ -1312,7 +999,7 @@ class Parser:
             return ParseResult(matched_key=text, is_result_click=True,
                                result_number=n)
 
-        # "open link N" / "click link N" / "open result N"  
+        # "open link N" / "click link N" / "open result N"
         m = re.match(r"^(?:open|click)\s+(?:link|result)\s+(\d+)$", text)
         if m:
             n = int(m.group(1))
@@ -1453,7 +1140,7 @@ class Parser:
     # ------------------------------------------------------------------ #
     def _match_intent(self, text: str, context=None) -> ParseResult:
         """
-        v1.4 — Intent-based fallback using NLP intent extraction.
+        Intent-based fallback using NLP intent extraction.
         Handles natural phrases like "launch chrome" → open chrome.
         """
         intent, obj, param = _nlp.extract_intent(text)
@@ -1470,7 +1157,7 @@ class Parser:
                 window_action="smart_open", window_target=obj,
             )
 
-        # close / quit / kill / terminate — use dynamic close (v1.5)
+        # close / quit / kill / terminate — use dynamic close
         if intent == "close" and obj:
             return ParseResult(matched_key=f"close {obj}",
                                is_dynamic_close=True, close_target=obj)
@@ -1514,16 +1201,16 @@ class Parser:
             entry = self.parameterized[key]
             extract_after = entry.get("extract_after", key).lower()
             aliases = [a.lower() for a in entry.get("aliases", [])]
-            
+
             # Check main trigger and all aliases
             triggers = [extract_after] + aliases
-            
+
             matched_trigger = None
             for trigger in sorted(triggers, key=len, reverse=True):
                 if text.startswith(trigger):
                     matched_trigger = trigger
                     break
-            
+
             if not matched_trigger:
                 continue
 
@@ -1544,7 +1231,7 @@ class Parser:
                     f"Start-Process {browser}", command, count=1,
                 )
 
-            # v1.4 — Smart search routing: if browser is active, search in current tab
+            # Smart search routing: if browser is active, search in current tab
             if key in ("search", "search youtube"):
                 return ParseResult(
                     matched_key=f"{key} {raw_query}",
@@ -1558,7 +1245,7 @@ class Parser:
         return ParseResult()
 
     # ------------------------------------------------------------------ #
-    # Volume command sets (v2.3 fix: handle natively, not via PowerShell)
+    # Volume command sets
     _VOLUME_UP_PHRASES = frozenset({
         "increase volume", "volume up", "louder", "turn up volume",
         "raise volume", "up volume", "more volume", "make it louder",
@@ -1573,7 +1260,7 @@ class Parser:
     })
 
     def _match_volume(self, text: str) -> ParseResult | None:
-        """Match volume control commands for native handling (v2.3 fix)."""
+        """Match volume control commands for native handling."""
         if text in self._VOLUME_UP_PHRASES:
             return ParseResult(matched_key=text, is_volume=True, volume_action="up")
         if text in self._VOLUME_DOWN_PHRASES:
@@ -1613,7 +1300,7 @@ class Parser:
                 ps_cmd = (f"schtasks /Create /TN '{task_name}' /TR "
                           f"\"powershell -NoProfile -Command {action}\" /SC ONCE /ST {parsed_time} /F")
                 return ParseResult(matched_key=f"{key} at {parsed_time}", commands=[ps_cmd],
-                                   is_scheduler=True, needs_confirmation=True)
+                                   needs_confirmation=True)
         return ParseResult()
 
     @staticmethod
@@ -1632,16 +1319,14 @@ class Parser:
             h, mi, p = int(m.group(1)), int(m.group(2)), m.group(3)
             if not 1 <= h <= 12:
                 return None
-            if p == "pm" and h != 12: h += 12
-            elif p == "am" and h == 12: h = 0
+            h = h % 12 + (12 if p == "pm" else 0)
             return f"{h:02d}:{mi:02d}"
         m = re.match(r"(\d{1,2})\s*(am|pm)", time_str)
         if m:
             h, p = int(m.group(1)), m.group(2)
             if not 1 <= h <= 12:
                 return None
-            if p == "pm" and h != 12: h += 12
-            elif p == "am" and h == 12: h = 0
+            h = h % 12 + (12 if p == "pm" else 0)
             return f"{h:02d}:00"
         m = re.match(r"(\d{1,2}):(\d{2})$", time_str)
         if m:
@@ -1717,14 +1402,22 @@ class Parser:
         return ParseResult()
 
     # ------------------------------------------------------------------ #
+    def suggest(self, text: str) -> str | None:
+        """Return the harmless command closest to a phrase that did not match."""
+        known = [*self.static, *self.developer, *self.system, *self.chains, *self._key_map]
+        match = _nlp.fuzzy_match(_nlp.clean(text), _safety.remove_dangerous_from_fuzzy(known), threshold=0.7)
+        # The filter knows keywords only, so check what the command would do.
+        return match if match and not self.parse(match).needs_confirmation else None
+
+    # ------------------------------------------------------------------ #
     def list_commands(self) -> list[str]:
         all_keys = []
         all_keys.extend(self.static.keys())
         all_keys.extend(self.developer.keys())
         all_keys.extend(self.system.keys())
-        all_keys.extend(f"{k} <...>" for k in self.parameterized.keys())
+        all_keys.extend(f"{k} <...>" for k in self.parameterized)
         all_keys.extend(self.chains.keys())
-        all_keys.extend(f"{k} <time>" for k in self.scheduler.keys())
+        all_keys.extend(f"{k} <time>" for k in self.scheduler)
         all_keys.extend(self.context_cmds.keys())
         all_keys.extend(self.clipboard_cmds.keys())
         all_keys.extend(self.macro_cmds.keys())
