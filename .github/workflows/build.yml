@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build:
     runs-on: windows-latest
@@ -34,8 +38,30 @@ jobs:
       - name: Download speech model
         run: python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-base', local_dir='models/whisper/base')"
 
+      # One process per file: they run side by side, and a hang names its file.
       - name: Tests
-        run: python -m pytest -q
+        shell: bash
+        timeout-minutes: 6
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          pids=(); names=()
+          for file in tests/test_*.py; do
+            name=$(basename "$file" .py)
+            timeout -k 5 240 python -X utf8 -m pytest -q --tb=short "$file" > "$RUNNER_TEMP/tests/$name.log" 2>&1 &
+            pids+=($!); names+=("$name")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            code=0; wait "${pids[$i]}" || code=$?
+            log="$RUNNER_TEMP/tests/${names[$i]}.log"
+            echo "::group::${names[$i]} (exit $code)"; cat "$log"; echo "::endgroup::"
+            if [ "$code" -ne 0 ]; then
+              failed=1
+              details=$(grep -E '^(E  |FAILED|ERROR)|File ".*(tests|varna-voice-assistant)|passed|failed' "$log" | head -25 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+              echo "::error title=${names[$i]} exit $code::${details:-no output}"
+            fi
+          done
+          exit $failed
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y

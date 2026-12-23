@@ -28,6 +28,7 @@ class StreamMicrophone(sr.AudioSource):
 
     def __init__(self, recordings):
         self.recordings = recordings
+        self.on_finished = None
         self.SAMPLE_RATE, self.SAMPLE_WIDTH, self.CHUNK = RATE, 2, 1024
         self.stream, self.data, self.opened = None, b"", 0
 
@@ -35,6 +36,8 @@ class StreamMicrophone(sr.AudioSource):
         self.opened += 1
         # The first use is the calibration, which hears an empty room.
         index = self.opened - 2
+        if index > len(self.recordings) and self.on_finished:
+            self.on_finished()  # "goodbye" was not understood: end, don't wait forever
         speech = self.recordings[index] if 0 <= index < len(self.recordings) else b""
         self.data = b"\x00\x00" * (RATE // 2) + speech + b"\x00\x00" * (RATE * 3)
         self.stream = self
@@ -61,7 +64,11 @@ def run(monkeypatch, tmp_path):
         fakes = {name: MagicMock() for name in ("speaker", "keyboard", "tray", "executor", "windows")}
         fakes["windows"].smart_open.return_value = ("launched", "Opened")
         monkeypatch.setattr(main, "Speaker", lambda: fakes["speaker"])
-        monkeypatch.setattr(main, "TrayUI", lambda on_exit: fakes["tray"])
+
+        def make_tray(on_exit):
+            microphone.on_finished = on_exit
+            return fakes["tray"]
+        monkeypatch.setattr(main, "TrayUI", make_tray)
         monkeypatch.setattr(main, "Executor", lambda: fakes["executor"])
         monkeypatch.setattr(main, "WindowManager", lambda: fakes["windows"])
         monkeypatch.setattr(main, "AppManager", MagicMock())
@@ -77,6 +84,8 @@ def run(monkeypatch, tmp_path):
 def test_each_spoken_command_runs_exactly_once(run):
     result = run(["open notepad", "type how are you", "power off", "no, don't do it", "goodbye"])
     assert result["exit_code"] == 0
+    heard = [c.args[0] for c in result["tray"].update_speech.call_args_list]
+    assert len(heard) == 4, heard  # the refusal is heard by the confirmation instead
     result["windows"].smart_open.assert_called_once_with("notepad")
     typed = [c.args[0].strip("?. ") for c in result["keyboard"].write.call_args_list]
     assert typed == ["how are you"]
