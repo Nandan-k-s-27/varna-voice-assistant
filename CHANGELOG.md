@@ -16,8 +16,10 @@
 ### Privacy
 - Audio that the offline engine could not understand was sent to Google. Nothing is sent now unless you turn on `allow_cloud_fallback`.
 - The app no longer ships an app list from the developer's PC, which also kept VARNA from finding your own apps.
+- Recordings are no longer written to temporary files.
 
 ### Improved
+- Speech recognition works again on new installs from source. It failed with current versions of the PyAV library.
 - The speech model is included in the installer, so the first start works offline.
 - Starts about 9 seconds faster from source.
 - Searches keep your words: "search recipes from india" no longer searches for "recipes chrome india", and "search salt and pepper" is one search.

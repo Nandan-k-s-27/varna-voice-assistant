@@ -28,9 +28,6 @@ Usage:
 import json
 import os
 import sys
-import io
-import wave
-import tempfile
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -287,64 +284,50 @@ class WhisperEngine(STTEngine):
         self._check_auto_switch()
 
         try:
-            # Convert AudioData to WAV bytes
-            wav_bytes = self._audio_to_wav(audio_data)
-            if wav_bytes is None:
+            samples = self._audio_to_samples(audio_data)
+            if samples is None or not len(samples):
                 return None
 
-            # The recording only lives in a temp file while it is transcribed.
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp.write(wav_bytes)
-                tmp_path = tmp.name
-
-            try:
-                # Transcribe with current model
-                result = self._transcribe_file(tmp_path)
+            # Transcribe with current model
+            result = self._transcribe_samples(samples)
+            
+            if result is None:
+                return None
+            
+            # Check confidence and try fallback if needed
+            if (enable_fallback and 
+                result.confidence < confidence_threshold and
+                self._current_model_name == "tiny" and
+                find_local_model("base") is not None):
                 
-                if result is None:
-                    return None
+                log.info("Low confidence (%.2f < %.2f), trying fallback model",
+                        result.confidence, confidence_threshold)
                 
-                # Check confidence and try fallback if needed
-                if (enable_fallback and 
-                    result.confidence < confidence_threshold and
-                    self._current_model_name == "tiny" and
-                    find_local_model("base") is not None):
-                    
-                    log.info("Low confidence (%.2f < %.2f), trying fallback model",
-                            result.confidence, confidence_threshold)
-                    
-                    # Try with base model
-                    self._load_model("base")
-                    fallback_result = self._transcribe_file(tmp_path)
-                    
-                    # Switch back to tiny
-                    self._load_model("tiny")
-                    
-                    if fallback_result and fallback_result.confidence > result.confidence:
-                        fallback_result.was_fallback = True
-                        log.info("Fallback improved: '%s' (conf=%.2f) → '%s' (conf=%.2f)",
-                                result.text, result.confidence,
-                                fallback_result.text, fallback_result.confidence)
-                        return fallback_result
+                # Try with base model
+                self._load_model("base")
+                fallback_result = self._transcribe_samples(samples)
                 
-                return result
-
-            finally:
-                # Clean up temp file
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+                # Switch back to tiny
+                self._load_model("tiny")
+                
+                if fallback_result and fallback_result.confidence > result.confidence:
+                    fallback_result.was_fallback = True
+                    log.info("Fallback improved: '%s' (conf=%.2f) → '%s' (conf=%.2f)",
+                            result.text, result.confidence,
+                            fallback_result.text, fallback_result.confidence)
+                    return fallback_result
+            
+            return result
 
         except Exception as e:
             log.error("Whisper transcription error: %s", e)
             return None
     
-    def _transcribe_file(self, file_path: str) -> TranscriptionResult | None:
+    def _transcribe_samples(self, samples) -> TranscriptionResult | None:
         """Internal transcription with confidence extraction."""
         try:
             segments, info = self.model.transcribe(
-                file_path,
+                samples,
                 language=self.language,
                 beam_size=5,
                 best_of=3,
@@ -399,36 +382,21 @@ class WhisperEngine(STTEngine):
             log.error("Transcription error: %s", e)
             return None
 
-    def _audio_to_wav(self, audio_data) -> bytes | None:
-        """Convert speech_recognition AudioData to WAV bytes."""
-        try:
-            # If it's already bytes, assume it's raw PCM
-            if isinstance(audio_data, bytes):
-                return audio_data
+    @staticmethod
+    def _audio_to_samples(audio_data):
+        """
+        Convert a recording to what Whisper expects: 16 kHz mono floats.
 
-            # If it's AudioData from speech_recognition
-            if hasattr(audio_data, 'get_wav_data'):
-                return audio_data.get_wav_data()
+        Passing samples instead of a file keeps recordings off the disk and
+        avoids faster-whisper's file decoder, which breaks with newer PyAV.
+        """
+        import numpy as np
 
-            # If it's AudioData with frame_data
-            if hasattr(audio_data, 'frame_data'):
-                sample_rate = getattr(audio_data, 'sample_rate', 16000)
-                sample_width = getattr(audio_data, 'sample_width', 2)
-
-                buffer = io.BytesIO()
-                with wave.open(buffer, 'wb') as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(sample_width)
-                    wf.setframerate(sample_rate)
-                    wf.writeframes(audio_data.frame_data)
-                return buffer.getvalue()
-
+        if not hasattr(audio_data, "get_raw_data"):
             log.error("Unknown audio data type: %s", type(audio_data))
             return None
-
-        except Exception as e:
-            log.error("Failed to convert audio to WAV: %s", e)
-            return None
+        raw = audio_data.get_raw_data(convert_rate=16000, convert_width=2)
+        return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
     def is_available(self) -> bool:
         """Check if Whisper is ready."""
